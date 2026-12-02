@@ -1,5 +1,6 @@
 package ar.com.martinrevert.movienotifier.controller;
 
+import ar.com.martinrevert.movienotifier.dto.SubscriptionResponse;
 import ar.com.martinrevert.movienotifier.model.Subscription;
 import ar.com.martinrevert.movienotifier.service.SubscriptionService;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,12 +39,12 @@ class SubscriptionControllerTest {
 
         when(subscriptionService.subscribe("token-123")).thenReturn(subscription);
 
-        ResponseEntity<Subscription> response = controller.subscribe("token-123");
+        ResponseEntity<SubscriptionResponse> response = controller.subscribe("token-123");
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         assertNotNull(response.getBody());
-        assertEquals(1L, response.getBody().getId());
-        assertEquals("token-123", response.getBody().getRegistrationToken());
+        assertEquals(1L, response.getBody().id());
+        assertEquals("token-123", response.getBody().registrationToken());
         verify(subscriptionService).subscribe("token-123");
     }
 
@@ -60,12 +61,9 @@ class SubscriptionControllerTest {
         Subscription subscription = new Subscription("another-token");
         when(subscriptionService.subscribe("another-token")).thenReturn(subscription);
 
-        ResponseEntity<Subscription> response = controller.subscribe("another-token");
+        ResponseEntity<SubscriptionResponse> response = controller.subscribe("another-token");
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         verify(subscriptionService).subscribe("another-token");
     }
 }
-
-
-
