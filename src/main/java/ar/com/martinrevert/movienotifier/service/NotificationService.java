@@ -1,21 +1,24 @@
 package ar.com.martinrevert.movienotifier.service;
 
 import ar.com.martinrevert.movienotifier.model.Subscription;
-import com.google.firebase.messaging.FirebaseMessaging;
-import com.google.firebase.messaging.MessagingErrorCode;
-import com.google.firebase.messaging.Message;
-import com.google.firebase.messaging.FirebaseMessagingException;
-import com.google.firebase.messaging.Notification;
 import com.google.firebase.messaging.AndroidConfig;
 import com.google.firebase.messaging.AndroidNotification;
 import com.google.firebase.messaging.ApnsConfig;
 import com.google.firebase.messaging.Aps;
 import com.google.firebase.messaging.ApsAlert;
+import com.google.firebase.messaging.BatchResponse;
+import com.google.firebase.messaging.FirebaseMessaging;
+import com.google.firebase.messaging.FirebaseMessagingException;
+import com.google.firebase.messaging.MessagingErrorCode;
+import com.google.firebase.messaging.MulticastMessage;
+import com.google.firebase.messaging.Notification;
+import com.google.firebase.messaging.SendResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
@@ -24,6 +27,7 @@ import java.util.stream.Collectors;
 public class NotificationService {
 
     private static final Logger logger = LoggerFactory.getLogger(NotificationService.class);
+    static final int FCM_MULTICAST_BATCH_SIZE = 500;
 
     private final SubscriptionService subscriptionService;
     private final FirebaseMessaging firebaseMessaging;
@@ -41,8 +45,8 @@ public class NotificationService {
     }
 
     /**
-     * Sends a movie notification to every currently subscribed token.
-     * Invalid tokens are removed when Firebase reports terminal token errors.
+     * Sends a movie notification to all currently subscribed tokens using FCM multicast batches.
+     * Invalid tokens are removed in bulk when Firebase reports terminal token errors.
      *
      * @param title movie title
      * @param movieId movie identifier
@@ -66,102 +70,139 @@ public class NotificationService {
             return;
         }
 
-        logger.info("Sending notification for movie '{}' to {} subscribers.", resolvedTitle, subscriptions.size());
-
+        List<String> validTokens = new ArrayList<>(subscriptions.size());
         for (Subscription subscription : subscriptions) {
             String token = validateToken(subscription.getRegistrationToken());
             if (token == null) {
                 logger.warn("Skipping subscription id={} due to blank registration token.", subscription.getId());
                 continue;
             }
+            validTokens.add(token);
+        }
 
-            logger.debug("Preparing FCM message for subscription id={} token={}",
-                    subscription.getId(), shortenToken(token));
+        if (validTokens.isEmpty()) {
+            logger.info("No valid registration tokens found for movie: {}", resolvedTitle);
+            return;
+        }
 
-            Message message = buildMessage(
-                resolvedTitle,
-                resolvedBody,
-                resolvedMovieId,
-                resolvedPosterUrl,
-                resolvedGenres,
-                resolvedCountry,
-                resolvedRating,
-                token
-            );
+        logger.info("Sending notification for movie '{}' to {} subscriber(s).", resolvedTitle, validTokens.size());
 
-            try {
-                String response = firebaseMessaging.send(message);
-                logger.info("Successfully sent message to token {}: {}", shortenToken(token), response);
-            } catch (FirebaseMessagingException e) {
-                logger.error("Failed to send message to token {}: {}", shortenToken(token), e.getMessage());
-                if (shouldDeleteSubscription(e)) {
-                    subscriptionService.unsubscribe(token);
-                    logger.warn("Removed invalid subscription token after FCM rejection: {}", shortenToken(token));
+        List<String> invalidTokens = new ArrayList<>();
+        try {
+            for (int start = 0; start < validTokens.size(); start += FCM_MULTICAST_BATCH_SIZE) {
+                int end = Math.min(start + FCM_MULTICAST_BATCH_SIZE, validTokens.size());
+                List<String> batchTokens = validTokens.subList(start, end);
+
+                MulticastMessage message = buildMulticastMessage(
+                    resolvedTitle,
+                    resolvedBody,
+                    resolvedMovieId,
+                    resolvedPosterUrl,
+                    resolvedGenres,
+                    resolvedCountry,
+                    resolvedRating,
+                    batchTokens
+                );
+
+                try {
+                    BatchResponse batchResponse = firebaseMessaging.sendEachForMulticast(message);
+                    logger.info(
+                        "FCM multicast batch completed for '{}': success={} failure={}",
+                        resolvedTitle,
+                        batchResponse.getSuccessCount(),
+                        batchResponse.getFailureCount()
+                    );
+
+                    if (batchResponse.getFailureCount() > 0) {
+                        List<SendResponse> responses = batchResponse.getResponses();
+                        int limit = Math.min(responses.size(), batchTokens.size());
+                        for (int i = 0; i < limit; i++) {
+                            SendResponse sendResponse = responses.get(i);
+                            if (!sendResponse.isSuccessful()) {
+                                String failedToken = batchTokens.get(i);
+                                FirebaseMessagingException ex = sendResponse.getException();
+                                if (ex != null) {
+                                    logger.error("Failed to send message to token {}: {}",
+                                        Subscription.maskToken(failedToken), ex.getMessage());
+                                    if (shouldDeleteSubscription(ex)) {
+                                        invalidTokens.add(failedToken);
+                                    }
+                                } else {
+                                    logger.error("Failed to send message to token {}: unknown error",
+                                        Subscription.maskToken(failedToken));
+                                }
+                            }
+                        }
+                    }
+                } catch (FirebaseMessagingException e) {
+                    logger.error("Failed to send FCM multicast batch for '{}': {}", resolvedTitle, e.getMessage());
+                }
+            }
+        } finally {
+            if (!invalidTokens.isEmpty()) {
+                try {
+                    subscriptionService.unsubscribeAll(invalidTokens);
+                } catch (RuntimeException e) {
+                    logger.error("Failed to remove {} invalid subscription(s)", invalidTokens.size(), e);
                 }
             }
         }
     }
 
     /**
-     * Builds a platform-aware FCM message with notification and data payloads.
-     *
-     * @param title push notification title
-     * @param body push notification body
-     * @param posterUrl poster image URL
-     * @param genres normalized genres text
-     * @param country normalized country text
-     * @param rating normalized rating text
-     * @param token destination FCM registration token
-     * @return fully built Firebase message
+     * Builds a platform-aware FCM multicast message with notification and data payloads.
      */
-    private Message buildMessage(String title, String body, String movieId, String posterUrl, String genres, String country, String rating, String token) {
+    private MulticastMessage buildMulticastMessage(
+        String title,
+        String body,
+        String movieId,
+        String posterUrl,
+        String genres,
+        String country,
+        String rating,
+        List<String> tokens
+    ) {
         Notification.Builder notificationBuilder = Notification.builder()
-                .setTitle(title)
-                .setBody(body);
+            .setTitle(title)
+            .setBody(body);
 
         AndroidNotification.Builder androidNotificationBuilder = AndroidNotification.builder()
-                .setTitle(title)
-                .setBody(body);
+            .setTitle(title)
+            .setBody(body);
 
         if (posterUrl != null) {
             notificationBuilder.setImage(posterUrl);
             androidNotificationBuilder.setImage(posterUrl);
         }
 
-        return Message.builder()
-                .setToken(token)
-                .setNotification(notificationBuilder.build())
-                .putData("title", title)
-                .putData("body", body)
-                .putData("id", movieId)
-                .putData("posterUrl", defaultString(posterUrl))
-                .putData("genres", genres)
-                .putData("country", country)
-                .putData("rating", rating)
-                .setAndroidConfig(AndroidConfig.builder()
-                        .setPriority(AndroidConfig.Priority.HIGH)
-                        .setNotification(androidNotificationBuilder.build())
+        return MulticastMessage.builder()
+            .addAllTokens(tokens)
+            .setNotification(notificationBuilder.build())
+            .putData("title", title)
+            .putData("body", body)
+            .putData("id", movieId)
+            .putData("posterUrl", defaultString(posterUrl))
+            .putData("genres", genres)
+            .putData("country", country)
+            .putData("rating", rating)
+            .setAndroidConfig(AndroidConfig.builder()
+                .setPriority(AndroidConfig.Priority.HIGH)
+                .setNotification(androidNotificationBuilder.build())
+                .build())
+            .setApnsConfig(ApnsConfig.builder()
+                .putHeader("apns-priority", "10")
+                .putHeader("apns-push-type", "alert")
+                .setAps(Aps.builder()
+                    .setAlert(ApsAlert.builder()
+                        .setTitle(title)
+                        .setBody(body)
                         .build())
-                .setApnsConfig(ApnsConfig.builder()
-                        .putHeader("apns-priority", "10")
-                        .putHeader("apns-push-type", "alert")
-                        .setAps(Aps.builder()
-                                .setAlert(ApsAlert.builder()
-                                        .setTitle(title)
-                                        .setBody(body)
-                                        .build())
-                                .setSound("default")
-                                .build())
-                        .build())
-                .build();
+                    .setSound("default")
+                    .build())
+                .build())
+            .build();
     }
 
-    /**
-     * Normalizes input title, returning a safe fallback when blank.
-     *
-     * @param title candidate movie title
-     * @return normalized title used for notification payloads
-     */
     private String normalizeTitle(String title) {
         if (title == null || title.isBlank()) {
             return "New movie";
@@ -169,34 +210,14 @@ public class NotificationService {
         return title;
     }
 
-    /**
-     * Builds the notification body text displayed to the user.
-     *
-     * @param genres normalized genres text
-     * @param country normalized country text
-     * @param rating normalized rating text
-     * @return notification body text
-     */
     private String buildNotificationBody(String genres, String country, String rating) {
         return "Genres: " + genres + " | Country: " + country + " | Rating: " + rating;
     }
 
-    /**
-     * Normalizes movie id value.
-     *
-     * @param movieId movie identifier
-     * @return normalized id text
-     */
     private String normalizeMovieId(Integer movieId) {
         return movieId == null ? "" : String.valueOf(movieId);
     }
 
-    /**
-     * Normalizes poster URL.
-     *
-     * @param posterUrl poster URL candidate
-     * @return URL when present, otherwise null
-     */
     private String normalizePosterUrl(String posterUrl) {
         if (posterUrl == null || posterUrl.isBlank()) {
             return null;
@@ -204,12 +225,6 @@ public class NotificationService {
         return posterUrl;
     }
 
-    /**
-     * Normalizes genres list into a comma-separated string.
-     *
-     * @param genres genres list
-     * @return normalized genres text
-     */
     private String normalizeGenres(List<String> genres) {
         if (genres == null || genres.isEmpty()) {
             return "Unknown";
@@ -220,12 +235,6 @@ public class NotificationService {
         return joined.isBlank() ? "Unknown" : joined;
     }
 
-    /**
-     * Normalizes country string.
-     *
-     * @param country country candidate
-     * @return normalized country
-     */
     private String normalizeCountry(String country) {
         if (country == null || country.isBlank()) {
             return "Unknown";
@@ -233,12 +242,6 @@ public class NotificationService {
         return country;
     }
 
-    /**
-     * Normalizes rating value.
-     *
-     * @param rating rating candidate
-     * @return normalized rating text
-     */
     private String normalizeRating(Double rating) {
         if (rating == null) {
             return "N/A";
@@ -246,22 +249,10 @@ public class NotificationService {
         return String.format(Locale.US, "%.1f", rating);
     }
 
-    /**
-     * Converts nullable value to non-null string for data payload.
-     *
-     * @param value input value
-     * @return original value or empty string
-     */
     private String defaultString(String value) {
         return value == null ? "" : value;
     }
 
-    /**
-     * Validates token presence while preserving original token bytes.
-     *
-     * @param token raw registration token from storage
-     * @return token if usable, otherwise null
-     */
     private String validateToken(String token) {
         if (token == null) {
             return null;
@@ -270,25 +261,6 @@ public class NotificationService {
         return token.isBlank() ? null : token;
     }
 
-    /**
-     * Produces a shortened token representation for safe log output.
-     *
-     * @param token full registration token
-     * @return masked token preserving start and end segments
-     */
-    private String shortenToken(String token) {
-        if (token.length() <= 12) {
-            return token;
-        }
-        return token.substring(0, 8) + "..." + token.substring(token.length() - 4);
-    }
-
-    /**
-     * Determines whether a Firebase error means the subscription must be deleted.
-     *
-     * @param exception Firebase send exception
-     * @return true when the token is permanently invalid/unregistered
-     */
     private boolean shouldDeleteSubscription(FirebaseMessagingException exception) {
         MessagingErrorCode messagingErrorCode = exception.getMessagingErrorCode();
         if (messagingErrorCode == MessagingErrorCode.UNREGISTERED || messagingErrorCode == MessagingErrorCode.SENDER_ID_MISMATCH) {
@@ -308,12 +280,6 @@ public class NotificationService {
         return normalized.equals("UNREGISTERED") || normalized.equals("REGISTRATION_TOKEN_NOT_REGISTERED");
     }
 
-    /**
-     * Detects invalid-token signals in INVALID_ARGUMENT error messages.
-     *
-     * @param exception Firebase send exception
-     * @return true when message text indicates an invalid registration token
-     */
     private boolean looksLikeInvalidToken(FirebaseMessagingException exception) {
         String message = exception.getMessage();
         if (message == null) {
@@ -322,9 +288,7 @@ public class NotificationService {
 
         String normalized = message.toLowerCase(Locale.ROOT);
         return normalized.contains("registration token")
-                || normalized.contains("not a valid fcm registration token")
-                || normalized.contains("requested entity was not found");
+            || normalized.contains("not a valid fcm registration token")
+            || normalized.contains("requested entity was not found");
     }
-
 }
-

@@ -1,10 +1,12 @@
 package ar.com.martinrevert.movienotifier.service;
 
 import ar.com.martinrevert.movienotifier.model.Subscription;
+import com.google.firebase.messaging.BatchResponse;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.messaging.FirebaseMessagingException;
-import com.google.firebase.messaging.Message;
 import com.google.firebase.messaging.MessagingErrorCode;
+import com.google.firebase.messaging.MulticastMessage;
+import com.google.firebase.messaging.SendResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -13,11 +15,13 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import static org.mockito.ArgumentMatchers.any;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -46,50 +50,53 @@ class NotificationServiceTest {
 
         notificationService.sendMovieNotification("Movie", null, null, null, null, null);
 
-        verify(firebaseMessaging, never()).send(any());
+        verify(firebaseMessaging, never()).sendEachForMulticast(any());
     }
 
     @Test
     void sendMovieNotificationRemovesSubscriptionForUnregisteredToken() throws Exception {
         Subscription subscription = new Subscription("dead-token");
         FirebaseMessagingException exception = mock(FirebaseMessagingException.class);
-
-        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
         when(exception.getMessagingErrorCode()).thenReturn(MessagingErrorCode.UNREGISTERED);
-        when(firebaseMessaging.send(any())).thenThrow(exception);
+
+        BatchResponse batchResponse = mockFailureBatchResponse(exception);
+        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(batchResponse);
 
         notificationService.sendMovieNotification("Movie", null, null, null, null, null);
 
-        verify(subscriptionService).unsubscribe("dead-token");
+        verify(subscriptionService).unsubscribeAll(List.of("dead-token"));
     }
 
     @Test
     void sendMovieNotificationKeepsSubscriptionForTransientError() throws Exception {
         Subscription subscription = new Subscription("temporary-token");
         FirebaseMessagingException exception = mock(FirebaseMessagingException.class);
-
-        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
         when(exception.getMessagingErrorCode()).thenReturn(MessagingErrorCode.UNAVAILABLE);
-        when(firebaseMessaging.send(any())).thenThrow(exception);
+
+        BatchResponse batchResponse = mockFailureBatchResponse(exception);
+        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(batchResponse);
 
         notificationService.sendMovieNotification("Movie", null, null, null, null, null);
 
-        verify(subscriptionService, never()).unsubscribe("temporary-token");
+        verify(subscriptionService, never()).unsubscribeAll(anyCollection());
     }
 
     @Test
     void sendMovieNotificationRemovesSubscriptionWhenInvalidArgumentMentionsToken() throws Exception {
         Subscription subscription = new Subscription("broken-token");
         FirebaseMessagingException exception = mock(FirebaseMessagingException.class);
-
-        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
         when(exception.getMessagingErrorCode()).thenReturn(MessagingErrorCode.INVALID_ARGUMENT);
         when(exception.getMessage()).thenReturn("The registration token is not a valid FCM registration token");
-        when(firebaseMessaging.send(any())).thenThrow(exception);
+
+        BatchResponse batchResponse = mockFailureBatchResponse(exception);
+        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(subscription));
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(batchResponse);
 
         notificationService.sendMovieNotification("Movie", null, null, null, null, null);
 
-        verify(subscriptionService).unsubscribe("broken-token");
+        verify(subscriptionService).unsubscribeAll(List.of("broken-token"));
     }
 
     @Test
@@ -101,19 +108,67 @@ class NotificationServiceTest {
         Subscription valid = new Subscription("valid-token");
         valid.setId(3L);
 
+        BatchResponse batchResponse = mockSuccessBatchResponse(1);
         when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(blank, nullToken, valid));
-        when(firebaseMessaging.send(any())).thenReturn("ok");
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(batchResponse);
 
         notificationService.sendMovieNotification("Movie", null, null, null, null, null);
 
-        verify(firebaseMessaging, times(1)).send(any());
+        ArgumentCaptor<MulticastMessage> captor = ArgumentCaptor.forClass(MulticastMessage.class);
+        verify(firebaseMessaging, times(1)).sendEachForMulticast(captor.capture());
+        assertEquals(List.of("valid-token"), extractTokens(captor.getValue()));
+    }
+
+    @Test
+    void sendMovieNotificationChunksBatchesAt500Tokens() throws Exception {
+        List<Subscription> subscriptions = new ArrayList<>(501);
+        for (int i = 0; i < 501; i++) {
+            subscriptions.add(new Subscription("token-" + i));
+        }
+
+        BatchResponse firstBatch = mockSuccessBatchResponse(500);
+        BatchResponse secondBatch = mockSuccessBatchResponse(1);
+        when(subscriptionService.getAllSubscriptions()).thenReturn(subscriptions);
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(firstBatch, secondBatch);
+
+        notificationService.sendMovieNotification("Movie", 10, null, List.of("Action"), "US", 8.0);
+
+        ArgumentCaptor<MulticastMessage> captor = ArgumentCaptor.forClass(MulticastMessage.class);
+        verify(firebaseMessaging, times(2)).sendEachForMulticast(captor.capture());
+        assertEquals(500, extractTokens(captor.getAllValues().get(0)).size());
+        assertEquals(1, extractTokens(captor.getAllValues().get(1)).size());
+    }
+
+    @Test
+    void sendMovieNotificationStillCleansUpInvalidTokensWhenLaterBatchThrowsRuntimeException() throws Exception {
+        List<Subscription> subscriptions = new ArrayList<>(501);
+        for (int i = 0; i < 501; i++) {
+            subscriptions.add(new Subscription("token-" + i));
+        }
+
+        FirebaseMessagingException unregistered = mock(FirebaseMessagingException.class);
+        when(unregistered.getMessagingErrorCode()).thenReturn(MessagingErrorCode.UNREGISTERED);
+        BatchResponse firstBatch = mockFailureBatchResponse(unregistered);
+
+        when(subscriptionService.getAllSubscriptions()).thenReturn(subscriptions);
+        when(firebaseMessaging.sendEachForMulticast(any()))
+            .thenReturn(firstBatch)
+            .thenThrow(new RuntimeException("Unexpected transport error"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+            RuntimeException.class,
+            () -> notificationService.sendMovieNotification("Movie", 10, null, List.of("Action"), "US", 8.0)
+        );
+
+        verify(subscriptionService).unsubscribeAll(List.of("token-0"));
     }
 
     @Test
     void sendMovieNotificationBuildsNotificationAndDataPayload() throws Exception {
         Subscription valid = new Subscription("valid-token");
+        BatchResponse batchResponse = mockSuccessBatchResponse(1);
         when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(valid));
-        when(firebaseMessaging.send(any())).thenReturn("ok");
+        when(firebaseMessaging.sendEachForMulticast(any())).thenReturn(batchResponse);
 
         notificationService.sendMovieNotification(
             "Movie",
@@ -124,10 +179,10 @@ class NotificationServiceTest {
             8.7
         );
 
-        ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
-        verify(firebaseMessaging).send(messageCaptor.capture());
-        Message sentMessage = messageCaptor.getValue();
-        assertEquals("valid-token", extractToken(sentMessage));
+        ArgumentCaptor<MulticastMessage> messageCaptor = ArgumentCaptor.forClass(MulticastMessage.class);
+        verify(firebaseMessaging).sendEachForMulticast(messageCaptor.capture());
+        MulticastMessage sentMessage = messageCaptor.getValue();
+        assertEquals(List.of("valid-token"), extractTokens(sentMessage));
         Map<String, String> data = extractData(sentMessage);
         assertEquals("Movie", data.get("title"));
         assertEquals("Genres: Action, Drama | Country: Argentina | Rating: 8.7", data.get("body"));
@@ -143,19 +198,41 @@ class NotificationServiceTest {
         assertEquals("https://img.example/poster.jpg", extractStringField(notification, "image"));
     }
 
-    private String extractToken(Message message) throws Exception {
-        return extractStringField(message, "token");
+    private BatchResponse mockSuccessBatchResponse(int count) {
+        BatchResponse batchResponse = mock(BatchResponse.class);
+        when(batchResponse.getSuccessCount()).thenReturn(count);
+        when(batchResponse.getFailureCount()).thenReturn(0);
+        return batchResponse;
+    }
+
+    private BatchResponse mockFailureBatchResponse(FirebaseMessagingException exception) {
+        SendResponse sendResponse = mock(SendResponse.class);
+        when(sendResponse.isSuccessful()).thenReturn(false);
+        when(sendResponse.getException()).thenReturn(exception);
+
+        BatchResponse batchResponse = mock(BatchResponse.class);
+        when(batchResponse.getSuccessCount()).thenReturn(0);
+        when(batchResponse.getFailureCount()).thenReturn(1);
+        when(batchResponse.getResponses()).thenReturn(List.of(sendResponse));
+        return batchResponse;
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, String> extractData(Message message) throws Exception {
-        Field field = Message.class.getDeclaredField("data");
+    private List<String> extractTokens(MulticastMessage message) throws Exception {
+        Field field = MulticastMessage.class.getDeclaredField("tokens");
+        field.setAccessible(true);
+        return (List<String>) field.get(message);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, String> extractData(MulticastMessage message) throws Exception {
+        Field field = MulticastMessage.class.getDeclaredField("data");
         field.setAccessible(true);
         return (Map<String, String>) field.get(message);
     }
 
-    private Object extractNotification(Message message) throws Exception {
-        Field field = Message.class.getDeclaredField("notification");
+    private Object extractNotification(MulticastMessage message) throws Exception {
+        Field field = MulticastMessage.class.getDeclaredField("notification");
         field.setAccessible(true);
         return field.get(message);
     }
@@ -166,5 +243,3 @@ class NotificationServiceTest {
         return (String) field.get(object);
     }
 }
-
-

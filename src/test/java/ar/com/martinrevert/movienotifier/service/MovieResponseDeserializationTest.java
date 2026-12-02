@@ -5,6 +5,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class MovieResponseDeserializationTest {
@@ -26,7 +28,10 @@ class MovieResponseDeserializationTest {
                     "title_long": "Fez Summer '55 (2023)",
                     "medium_cover_image": "https://img.example/medium.jpg",
                     "large_cover_image": "https://img.example/large.jpg",
-                    "year": 2023
+                    "year": 2023,
+                    "rating": 7.4,
+                    "language": "en",
+                    "genres": ["Drama", "History"]
                   },
                   {
                     "id": 75188,
@@ -55,6 +60,10 @@ class MovieResponseDeserializationTest {
         assertEquals("Fez Summer '55", response.getData().getMovies().get(0).getTitle());
         assertEquals("https://img.example/medium.jpg", response.getData().getMovies().get(0).getMediumCoverImage());
         assertEquals("https://img.example/large.jpg", response.getData().getMovies().get(0).getLargeCoverImage());
+        assertEquals(7.4, response.getData().getMovies().get(0).getRating());
+        assertEquals("en", response.getData().getMovies().get(0).getLanguage());
+        assertEquals(List.of("Drama", "History"), response.getData().getMovies().get(0).getGenres());
+        assertNull(response.getData().getMovies().get(1).getRating());
+        assertNull(response.getData().getMovies().get(1).getLanguage());
     }
 }
-

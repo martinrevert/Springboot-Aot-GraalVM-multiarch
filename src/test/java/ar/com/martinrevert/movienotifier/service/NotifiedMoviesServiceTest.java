@@ -9,7 +9,10 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -21,6 +24,8 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class NotifiedMoviesServiceTest {
 
+    private static final Clock FIXED_CLOCK = Clock.fixed(Instant.parse("2026-12-01T12:00:00Z"), ZoneOffset.UTC);
+
     @Mock
     private NotifiedMovieRepository notifiedMovieRepository;
 
@@ -30,14 +35,15 @@ class NotifiedMoviesServiceTest {
     void setUp() {
         service = new NotifiedMoviesService(
             notifiedMovieRepository,
-            NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW
+            NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW,
+            FIXED_CLOCK
         );
     }
 
     @Test
     void getRecentlyNotifiedMoviesReturnsRepositoryResults() {
         NotifiedMovie movie = new NotifiedMovie(1, "Test Movie");
-        when(notifiedMovieRepository.findByNotifiedAtAfterOrderByNotifiedAtDesc(any(LocalDateTime.class)))
+        when(notifiedMovieRepository.findRecentlyNotified(any(LocalDateTime.class)))
             .thenReturn(List.of(movie));
 
         List<NotifiedMovie> result = service.getRecentlyNotifiedMovies();
@@ -48,27 +54,22 @@ class NotifiedMoviesServiceTest {
     }
 
     @Test
-    void getRecentlyNotifiedMoviesPassesCutoffWithin15DayWindow() {
-        when(notifiedMovieRepository.findByNotifiedAtAfterOrderByNotifiedAtDesc(any(LocalDateTime.class)))
+    void getRecentlyNotifiedMoviesPassesExact15DayCutoffFromClock() {
+        when(notifiedMovieRepository.findRecentlyNotified(any(LocalDateTime.class)))
             .thenReturn(List.of());
-
-        LocalDateTime before = LocalDateTime.now().minusDays(NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW).minusSeconds(5);
 
         service.getRecentlyNotifiedMovies();
 
         ArgumentCaptor<LocalDateTime> captor = ArgumentCaptor.forClass(LocalDateTime.class);
-        verify(notifiedMovieRepository).findByNotifiedAtAfterOrderByNotifiedAtDesc(captor.capture());
+        verify(notifiedMovieRepository).findRecentlyNotified(captor.capture());
 
-        LocalDateTime cutoff = captor.getValue();
-        // The cutoff should be approximately now-15days (within a 10-second tolerance)
-        assertTrue(cutoff.isAfter(before), "Cutoff should be after now-15days-5s");
-        assertTrue(cutoff.isBefore(LocalDateTime.now().minusDays(NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW).plusSeconds(5)),
-            "Cutoff should be before now-15days+5s");
+        LocalDateTime expectedCutoff = LocalDateTime.of(2026, 11, 16, 12, 0, 0);
+        assertEquals(expectedCutoff, captor.getValue());
     }
 
     @Test
     void getRecentlyNotifiedMoviesReturnsEmptyListWhenNoneFound() {
-        when(notifiedMovieRepository.findByNotifiedAtAfterOrderByNotifiedAtDesc(any(LocalDateTime.class)))
+        when(notifiedMovieRepository.findRecentlyNotified(any(LocalDateTime.class)))
             .thenReturn(List.of());
 
         List<NotifiedMovie> result = service.getRecentlyNotifiedMovies();
@@ -80,7 +81,7 @@ class NotifiedMoviesServiceTest {
     void getRecentlyNotifiedMoviesReturnsMultipleMoviesInOrder() {
         NotifiedMovie newer = new NotifiedMovie(2, "Newer Movie");
         NotifiedMovie older = new NotifiedMovie(1, "Older Movie");
-        when(notifiedMovieRepository.findByNotifiedAtAfterOrderByNotifiedAtDesc(any(LocalDateTime.class)))
+        when(notifiedMovieRepository.findRecentlyNotified(any(LocalDateTime.class)))
             .thenReturn(List.of(newer, older));
 
         List<NotifiedMovie> result = service.getRecentlyNotifiedMovies();

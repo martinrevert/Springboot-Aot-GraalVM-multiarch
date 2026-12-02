@@ -1,10 +1,13 @@
 package ar.com.martinrevert.movienotifier.controller;
 
+import ar.com.martinrevert.movienotifier.dto.SubscriptionResponse;
 import ar.com.martinrevert.movienotifier.model.Subscription;
 import ar.com.martinrevert.movienotifier.service.SubscriptionService;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/subscriptions")
@@ -17,7 +20,6 @@ public class SubscriptionController {
      *
      * @param subscriptionService subscription service
      */
-    @Autowired
     public SubscriptionController(SubscriptionService subscriptionService) {
         this.subscriptionService = subscriptionService;
     }
@@ -29,9 +31,9 @@ public class SubscriptionController {
      * @return created or existing subscription
      */
     @PostMapping("/subscribe")
-    public ResponseEntity<Subscription> subscribe(@RequestParam String token) {
+    public ResponseEntity<SubscriptionResponse> subscribe(@RequestParam String token) {
         Subscription subscription = subscriptionService.subscribe(token);
-        return ResponseEntity.ok(subscription);
+        return ResponseEntity.ok(SubscriptionResponse.from(subscription));
     }
 
     /**
@@ -46,6 +48,3 @@ public class SubscriptionController {
         return ResponseEntity.noContent().build();
     }
 }
-
-
-

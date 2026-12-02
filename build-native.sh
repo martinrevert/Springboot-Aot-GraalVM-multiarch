@@ -7,7 +7,6 @@ cd "$SCRIPT_DIR"
 OUTPUT_DIR="build/native/nativeCompile"
 BINARY_NAME="movie-notifier-native"
 BINARY_PATH="$OUTPUT_DIR/$BINARY_NAME"
-ARM64_GRAALVM_IMAGE="ghcr.io/graalvm/native-image-community:25"
 IMAGE_PLATFORM="linux/arm64"
 ARM64_MARCH="${ARM64_MARCH:-compatibility}"
 MAX_RAM_GB="${MAX_RAM_GB:-}"
@@ -73,41 +72,6 @@ copy_runtime_artifacts() {
     echo "Firebase credentials are expected to be mounted as a Docker volume at runtime; not copied into the image."
 }
 
-write_native_dockerfile() {
-    cat <<EOF > Dockerfile.native
-FROM $ARM64_GRAALVM_IMAGE AS builder
-WORKDIR /app
-COPY . .
-# Install dependencies for gradlew (findutils provides xargs)
-RUN microdnf install -y findutils bash
-RUN chmod +x gradlew
-# Run native build (CLEAN first to avoid stale AOT classes)
-# Force Gradle to use the container's Java install instead of host-specific paths.
-RUN export JAVA_HOME="\$(dirname "\$(dirname "\$(readlink -f "\$(command -v java)")")")" && \
-    export GRADLE_USER_HOME="/root/.gradle" && \
-    export GRADLE_OPTS="-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=${GRADLE_WORKERS} -Dorg.gradle.caching=true -Dorg.gradle.configuration-cache=true" && \
-    export JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=${GRADLE_WORKERS}" && \
-    ./gradlew --no-daemon --build-cache --configuration-cache --parallel --max-workers=${GRADLE_WORKERS} nativeCompile \
-      -Dorg.gradle.jvmargs="-Dorg.gradle.daemon=false -Dorg.gradle.caching=true -Dorg.gradle.configuration-cache=true" \
-      -PnativeTargetArch=arm64 \
-      -PnativeArmMarch="$ARM64_MARCH" \
-      -Dorg.gradle.java.installations.paths="\$JAVA_HOME" \
-      -Dorg.gradle.java.installations.auto-download=false
-
-FROM scratch AS binary-export
-COPY --from=builder /app/build/native/nativeCompile/movie-notifier-native /
-
-FROM debian:bookworm-slim AS runtime
-WORKDIR /opt/movie-notifier
-COPY --from=builder /app/build/native/nativeCompile/movie-notifier-native ./movie-notifier-native
-COPY --from=builder /app/src/main/resources/application.properties ./application.properties
-# Firebase credentials are mounted as a Docker volume at runtime and are intentionally not baked into the image.
-RUN chmod +x /opt/movie-notifier/movie-notifier-native
-EXPOSE 10000
-ENTRYPOINT ["/opt/movie-notifier/movie-notifier-native"]
-EOF
-}
-
 ensure_buildx_builder() {
     if ! docker buildx inspect "$BUILDER_NAME" &> /dev/null; then
         docker buildx create --name "$BUILDER_NAME" --use --driver docker-container
@@ -146,6 +110,11 @@ check_docker() {
 
 # Function for ARM64 build via Docker
 build_arm64() {
+    if [ ! -f "Dockerfile.native" ]; then
+        echo "Error: Dockerfile.native not found in '$SCRIPT_DIR'."
+        exit 1
+    fi
+
     echo "Starting ARM64 build using Docker..."
     echo "Using ARM64 native baseline: -march=$ARM64_MARCH"
     if [ "${#BUILDX_CACHE_ARGS[@]}" -gt 0 ]; then
@@ -163,10 +132,11 @@ build_arm64() {
     ensure_buildx_builder
 
     echo "Building ARM64 native binary..."
-    write_native_dockerfile
     docker buildx build \
         "${BUILDX_CACHE_ARGS[@]}" \
         --platform "$IMAGE_PLATFORM" \
+        --build-arg ARM64_MARCH="$ARM64_MARCH" \
+        --build-arg GRADLE_WORKERS="$GRADLE_WORKERS" \
         --target binary-export \
         -f Dockerfile.native \
         --output type=local,dest="$OUTPUT_DIR" \
@@ -185,13 +155,13 @@ build_arm64() {
     docker buildx build \
         "${BUILDX_CACHE_ARGS[@]}" \
         --platform "$IMAGE_PLATFORM" \
+        --build-arg ARM64_MARCH="$ARM64_MARCH" \
+        --build-arg GRADLE_WORKERS="$GRADLE_WORKERS" \
         --target runtime \
         -f Dockerfile.native \
         -t "$IMAGE_NAME_ARM64" \
         --output type=docker,dest="$IMAGE_TAR_PATH" \
         .
-
-    rm Dockerfile.native
 
     if [ ! -f "$IMAGE_TAR_PATH" ]; then
         echo "ARM64 image build finished but archive was not generated at '$IMAGE_TAR_PATH'."

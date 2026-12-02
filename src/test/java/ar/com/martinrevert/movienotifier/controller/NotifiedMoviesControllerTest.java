@@ -1,5 +1,6 @@
 package ar.com.martinrevert.movienotifier.controller;
 
+import ar.com.martinrevert.movienotifier.dto.NotifiedMovieResponse;
 import ar.com.martinrevert.movienotifier.model.NotifiedMovie;
 import ar.com.martinrevert.movienotifier.service.NotifiedMoviesService;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,13 +37,13 @@ class NotifiedMoviesControllerTest {
         NotifiedMovie movie = new NotifiedMovie(42, "Inception");
         when(notifiedMoviesService.getRecentlyNotifiedMovies()).thenReturn(List.of(movie));
 
-        ResponseEntity<List<NotifiedMovie>> response = controller.recentMovies();
+        ResponseEntity<List<NotifiedMovieResponse>> response = controller.recentMovies();
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         assertNotNull(response.getBody());
         assertEquals(1, response.getBody().size());
-        assertEquals(42, response.getBody().get(0).getMovieId());
-        assertEquals("Inception", response.getBody().get(0).getTitle());
+        assertEquals(42, response.getBody().get(0).movieId());
+        assertEquals("Inception", response.getBody().get(0).title());
         verify(notifiedMoviesService).getRecentlyNotifiedMovies();
     }
 
@@ -50,7 +51,7 @@ class NotifiedMoviesControllerTest {
     void recentMoviesReturnsOkWithEmptyListWhenNoRecentMovies() {
         when(notifiedMoviesService.getRecentlyNotifiedMovies()).thenReturn(List.of());
 
-        ResponseEntity<List<NotifiedMovie>> response = controller.recentMovies();
+        ResponseEntity<List<NotifiedMovieResponse>> response = controller.recentMovies();
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         assertNotNull(response.getBody());
@@ -64,11 +65,11 @@ class NotifiedMoviesControllerTest {
         NotifiedMovie second = new NotifiedMovie(2, "Movie Two");
         when(notifiedMoviesService.getRecentlyNotifiedMovies()).thenReturn(List.of(first, second));
 
-        ResponseEntity<List<NotifiedMovie>> response = controller.recentMovies();
+        ResponseEntity<List<NotifiedMovieResponse>> response = controller.recentMovies();
 
         assertNotNull(response.getBody());
         assertEquals(2, response.getBody().size());
-        assertEquals(1, response.getBody().get(0).getMovieId());
-        assertEquals(2, response.getBody().get(1).getMovieId());
+        assertEquals(1, response.getBody().get(0).movieId());
+        assertEquals(2, response.getBody().get(1).movieId());
     }
 }
