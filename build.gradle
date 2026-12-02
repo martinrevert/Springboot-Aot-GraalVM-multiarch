@@ -5,21 +5,30 @@ plugins {
     id 'org.graalvm.buildtools.native' version '0.11.1'
 }
 
-import java.io.ByteArrayOutputStream
 import java.util.Locale
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
-import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 
 group = 'ar.com.martinrevert'
-version = providers.gradleProperty('version').orElse('0.1.0').get()
+
+def gitLatestTagProvider = providers.exec {
+    commandLine('git', 'tag', '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname')
+    ignoreExitValue = true
+}.standardOutput.asText.map { out ->
+    def first = out.split(/\r?\n/).find { it.trim() }
+    first ? first.trim().replaceFirst(/^v/, '') : null
+}
+
+version = providers.gradleProperty('releaseVersion')
+    .orElse(providers.gradleProperty('version'))
+    .orElse(gitLatestTagProvider)
+    .getOrElse('unspecified')
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -57,7 +66,7 @@ bootJar {
 
 // GraalVM Native Image configuration
 // To build a native image locally, run: ./gradlew nativeCompile
-// To trigger an ARM64 SemVer release via GitHub Actions, run: ./gradlew nativeCompileARM64
+// Push to master (or run ./gradlew nativeCompileARM64) triggers ARM64 build & GHCR release in GitHub Actions.
 
 graalvmNative {
     metadataRepository {
@@ -154,9 +163,6 @@ abstract class ReleaseArm64Task extends DefaultTask {
     @Inject
     abstract ExecOperations getExecOperations()
 
-    @InputFile
-    abstract RegularFileProperty getGradlePropertiesFile()
-
     @Input
     abstract Property<String> getBumpType()
 
@@ -192,17 +198,23 @@ abstract class ReleaseArm64Task extends DefaultTask {
         def clean = value.replaceFirst(/^v/, '').replaceFirst(/-.*$/, '')
         def matcher = (clean =~ /^(\d+)\.(\d+)\.(\d+)$/)
         if (!matcher.matches()) {
-            throw new GradleException("Invalid SemVer '${value}'. Expected MAJOR.MINOR.PATCH (e.g. 0.1.0).")
+            throw new GradleException("Invalid SemVer '${value}'. Expected MAJOR.MINOR.PATCH (e.g. 1.2.3).")
         }
         return [matcher[0][1] as int, matcher[0][2] as int, matcher[0][3] as int]
     }
 
-    private static int compareSemVer(List<Integer> a, List<Integer> b) {
-        for (int i = 0; i < 3; i++) {
-            int cmp = Integer.compare(a[i], b[i])
-            if (cmp != 0) return cmp
+    private String detectBumpFromCommits(String latestTag) {
+        def rangeArgs = latestTag
+            ? ['log', "${latestTag}..HEAD", '--format=%s%n%b%n===END===']
+            : ['log', '--format=%s%n%b%n===END===']
+        def logText = runGit(rangeArgs, true)
+        if (logText =~ /(?m)(^BREAKING[ -]CHANGE:|^[a-zA-Z0-9_-]+(\([^)]+\))?!:)/) {
+            return 'major'
         }
-        return 0
+        if (logText =~ /(?m)^feat(\([^)]+\))?:/) {
+            return 'minor'
+        }
+        return 'patch'
     }
 
     @TaskAction
@@ -227,34 +239,27 @@ abstract class ReleaseArm64Task extends DefaultTask {
             runGit(['fetch', 'origin', '--tags'], true)
         }
 
-        def propsFile = gradlePropertiesFile.get().asFile
-        def propsContent = propsFile.getText('UTF-8')
-        def propMatcher = (propsContent =~ /(?m)^version\s*=\s*(.+)$/)
-        def fileVersion = propMatcher.find() ? propMatcher.group(1).trim() : '0.1.0'
-
         def latestTag = runGit(['tag', '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname'], true)
             .split(/\r?\n/)
             .findAll { it.trim() }
             .find { true }
 
-        def baseSemVer = parseSemVer(fileVersion)
-        if (latestTag) {
-            def tagSemVer = parseSemVer(latestTag)
-            if (compareSemVer(tagSemVer, baseSemVer) > 0) {
-                baseSemVer = tagSemVer
-            }
-        }
+        def baseSemVer = latestTag ? parseSemVer(latestTag) : [0, 0, 0]
 
         String nextVersion
+        String effectiveBump = bumpType.get().toLowerCase(Locale.ROOT)
         if (explicitVersion.isPresent() && explicitVersion.get().trim()) {
             def parsed = parseSemVer(explicitVersion.get().trim())
             nextVersion = "${parsed[0]}.${parsed[1]}.${parsed[2]}"
+            effectiveBump = 'explicit'
         } else {
-            def bump = bumpType.get().toLowerCase(Locale.ROOT)
+            if (effectiveBump == 'auto') {
+                effectiveBump = detectBumpFromCommits(latestTag)
+            }
             int major = baseSemVer[0]
             int minor = baseSemVer[1]
             int patch = baseSemVer[2]
-            switch (bump) {
+            switch (effectiveBump) {
                 case 'major':
                     major += 1
                     minor = 0
@@ -268,7 +273,7 @@ abstract class ReleaseArm64Task extends DefaultTask {
                     patch += 1
                     break
                 default:
-                    throw new GradleException("Unsupported -Pbump='${bump}'. Use 'patch', 'minor', or 'major'.")
+                    throw new GradleException("Unsupported -Pbump='${effectiveBump}'. Use 'auto', 'patch', 'minor', or 'major'.")
             }
             nextVersion = "${major}.${minor}.${patch}"
         }
@@ -279,20 +284,13 @@ abstract class ReleaseArm64Task extends DefaultTask {
             throw new GradleException("Git tag '${nextTag}' already exists. Use -PreleaseVersion=... or a different -Pbump.")
         }
 
-        logger.lifecycle("Preparing ARM64 release ${nextTag} (previous version=${fileVersion}, latestTag=${latestTag ?: 'none'})")
+        logger.lifecycle("Preparing ARM64 release ${nextTag} (bump=${effectiveBump}, latestTag=${latestTag ?: 'none'})")
 
         if (dryRun.get()) {
-            logger.lifecycle("[dryRun] Would update gradle.properties to version=${nextVersion}, commit, tag ${nextTag}, and push to origin/${branch}.")
+            logger.lifecycle("[dryRun] Would tag ${nextTag} on origin/${branch} and push tag to trigger GitHub Actions.")
             return
         }
 
-        def updatedProps = propMatcher.reset().find()
-            ? propsContent.replaceFirst(/(?m)^version\s*=\s*.+$/, "version=${nextVersion}")
-            : "version=${nextVersion}\n${propsContent}"
-        propsFile.setText(updatedProps, 'UTF-8')
-
-        runGit(['add', 'gradle.properties'])
-        runGit(['commit', '-m', "chore(release): ${nextTag}"])
         runGit(['tag', '-a', nextTag, '-m', "Release ${nextTag}"])
         runGit(['push', 'origin', branch])
         runGit(['push', 'origin', nextTag])
@@ -304,12 +302,11 @@ abstract class ReleaseArm64Task extends DefaultTask {
 
 tasks.register('nativeCompileARM64', ReleaseArm64Task) {
     group = 'distribution'
-    description = 'Runs tests, bumps SemVer, tags vX.Y.Z, and pushes to trigger ARM64 build & GHCR release in GitHub Actions.'
+    description = 'Runs tests, computes SemVer from commits (or -Pbump), tags vX.Y.Z, and pushes to trigger ARM64 build & GHCR release.'
     dependsOn tasks.named('test')
     notCompatibleWithConfigurationCache('Release task inspects and pushes git state.')
 
-    gradlePropertiesFile.set(layout.projectDirectory.file('gradle.properties'))
-    bumpType.set(providers.gradleProperty('bump').orElse('patch'))
+    bumpType.set(providers.gradleProperty('bump').orElse('auto'))
     explicitVersion.set(providers.gradleProperty('releaseVersion'))
     targetBranch.set(providers.gradleProperty('targetBranch').orElse('master'))
     dryRun.set(providers.gradleProperty('dryRun').map { it.toBoolean() }.orElse(false))
