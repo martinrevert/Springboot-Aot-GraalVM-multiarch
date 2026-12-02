@@ -1,0 +1,137 @@
+name: Release ARM64 Native & GHCR
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional SemVer override (e.g. 0.1.1) when triggered manually'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+          fi
+          TAG_NAME="v${VERSION}"
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/movie-notifier"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION}, tag=${TAG_NAME}, image=${IMAGE_NAME}"
+
+      - name: Set up GraalVM 25 (ARM64)
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm-community'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew test --no-daemon
+
+      - name: Compile ARM64 GraalVM native binary
+        run: |
+          ./gradlew nativeCompile --no-daemon \
+            -PnativeTargetArch=arm64 \
+            -PnativeArmMarch=compatibility \
+            -Dorg.gradle.java.installations.paths="${JAVA_HOME}" \
+            -Dorg.gradle.java.installations.auto-download=false
+
+      - name: Verify ARM64 binary & prepare Docker context
+        run: |
+          file build/native/nativeCompile/movie-notifier-native
+          mkdir -p dist-docker
+          cp build/native/nativeCompile/movie-notifier-native dist-docker/movie-notifier-native
+          cp src/main/resources/application.properties dist-docker/application.properties
+          chmod +x dist-docker/movie-notifier-native
+          cat <<'EOF' > dist-docker/Dockerfile
+          FROM debian:bookworm-slim
+          WORKDIR /opt/movie-notifier
+          COPY movie-notifier-native ./movie-notifier-native
+          COPY application.properties ./application.properties
+          RUN chmod +x /opt/movie-notifier/movie-notifier-native
+          EXPOSE 10000
+          ENTRYPOINT ["/opt/movie-notifier/movie-notifier-native"]
+          EOF
+          cp build/native/nativeCompile/movie-notifier-native "movie-notifier-native-linux-arm64"
+          sha256sum "movie-notifier-native-linux-arm64" > "movie-notifier-native-linux-arm64.sha256"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ARM64 Docker image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: dist-docker
+          file: dist-docker/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.description=Movie Notifier GraalVM Native ARM64
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Release ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            movie-notifier-native-linux-arm64
+            movie-notifier-native-linux-arm64.sha256
+
+      - name: Update docker-compose.yml on master for Portainer GitOps
+        run: |
+          rm -rf dist-docker movie-notifier-native-linux-arm64 movie-notifier-native-linux-arm64.sha256
+          git fetch origin master
+          git checkout -B master origin/master
+          sed -i -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}|" docker-compose.yml
+          if ! git diff --quiet docker-compose.yml; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docker-compose.yml
+            git commit -m "chore(deploy): ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }} [skip ci]"
+            git pull --rebase origin master
+            git push origin master
+          fi

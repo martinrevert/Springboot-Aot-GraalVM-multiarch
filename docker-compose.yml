@@ -1,0 +1,30 @@
+services:
+  movie-notifier:
+    image: ghcr.io/martinrevert/movie-notifier:0.1.0
+    platform: linux/arm64
+    container_name: movie-notifier
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        until [ -s /run/secrets/serviceAccountKey.json ]; do
+          echo "Waiting for Firebase secret..."
+          sleep 2
+        done
+        exec /opt/movie-notifier/movie-notifier-native
+    ports:
+      - "10000:10000"
+    environment:
+      SERVER_PORT: "10000"
+      SPRING_DATASOURCE_URL: "${SPRING_DATASOURCE_URL}"
+      SPRING_DATASOURCE_USERNAME: "${SPRING_DATASOURCE_USERNAME}"
+      SPRING_DATASOURCE_PASSWORD: "${SPRING_DATASOURCE_PASSWORD}"
+      FIREBASE_SERVICE_ACCOUNT_FILE: "/run/secrets/serviceAccountKey.json"
+    volumes:
+      - firebase_secret_vol:/run/secrets:ro
+
+volumes:
+  firebase_secret_vol:
+    external: true
+    name: firebase_secret_vol

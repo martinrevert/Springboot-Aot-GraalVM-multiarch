@@ -5,10 +5,21 @@ plugins {
     id 'org.graalvm.buildtools.native' version '0.11.1'
 }
 
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 
 group = 'ar.com.martinrevert'
-version = '0.0.1-SNAPSHOT'
+version = providers.gradleProperty('version').orElse('0.1.0').get()
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -45,7 +56,8 @@ bootJar {
 }
 
 // GraalVM Native Image configuration
-// To build a native image, run: ./gradlew nativeCompile
+// To build a native image locally, run: ./gradlew nativeCompile
+// To trigger an ARM64 SemVer release via GitHub Actions, run: ./gradlew nativeCompileARM64
 
 graalvmNative {
     metadataRepository {
@@ -65,10 +77,63 @@ graalvmNative {
                 .orElse(System.getenv('NATIVE_ARM_MARCH') ?: 'compatibility')
                 .get()
 
+            def detectedGraalVmVendor = providers.gradleProperty('graalvmVendor').orNull
+            if (!detectedGraalVmVendor) {
+                def candidateDirs = []
+                [
+                    providers.environmentVariable('GRAALVM_HOME').orNull,
+                    providers.environmentVariable('JAVA_HOME').orNull
+                ].findAll { it }.each { candidateDirs << new File(it) }
+
+                def customPaths = providers.gradleProperty('org.gradle.java.installations.paths').orNull
+                if (customPaths) {
+                    customPaths.split(',').collect { it.trim() }.findAll { it }.each {
+                        candidateDirs << new File(it)
+                    }
+                }
+
+                def userHome = System.getProperty('user.home')
+                def scanRoots = [
+                    new File('C:/Program Files/Java'),
+                    new File("${userHome}/.gradle/jdks"),
+                    new File("${userHome}/scoop/apps"),
+                    new File('/opt'),
+                    new File('/usr/lib/jvm')
+                ]
+                scanRoots.findAll { it.isDirectory() }.each { root ->
+                    root.listFiles()?.findAll { it.isDirectory() }?.each { dir ->
+                        candidateDirs << dir
+                        def currentDir = new File(dir, 'current')
+                        if (currentDir.isDirectory()) {
+                            candidateDirs << currentDir
+                        }
+                    }
+                }
+
+                for (File dir : candidateDirs) {
+                    def releaseFile = new File(dir, 'release')
+                    if (releaseFile.isFile()) {
+                        def text = releaseFile.getText('UTF-8')
+                        if (text.contains('JAVA_VERSION="25') && text.contains('GRAALVM_VERSION')) {
+                            if (text.contains('IMPLEMENTOR="Oracle Corporation"')) {
+                                detectedGraalVmVendor = 'Oracle'
+                                break
+                            } else if (text.contains('GraalVM')) {
+                                detectedGraalVmVendor = 'GraalVM'
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (!detectedGraalVmVendor) {
+                detectedGraalVmVendor = 'GraalVM'
+            }
+
             imageName = 'movie-notifier-native'
             javaLauncher = javaToolchains.launcherFor {
                 languageVersion = JavaLanguageVersion.of(25)
-                vendor = JvmVendorSpec.matching('GraalVM')
+                vendor = JvmVendorSpec.matching(detectedGraalVmVendor)
             }
             buildArgs.addAll([
                 '--no-fallback',
@@ -83,6 +148,172 @@ graalvmNative {
             }
         }
     }
+}
+
+abstract class ReleaseArm64Task extends DefaultTask {
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @InputFile
+    abstract RegularFileProperty getGradlePropertiesFile()
+
+    @Input
+    abstract Property<String> getBumpType()
+
+    @Input
+    @Optional
+    abstract Property<String> getExplicitVersion()
+
+    @Input
+    abstract Property<String> getTargetBranch()
+
+    @Input
+    abstract Property<Boolean> getDryRun()
+
+    @Input
+    abstract Property<Boolean> getAllowDirty()
+
+    private String runGit(List<String> args, boolean ignoreFailure = false) {
+        def stdout = new ByteArrayOutputStream()
+        def stderr = new ByteArrayOutputStream()
+        def result = execOperations.exec {
+            commandLine(['git'] + args)
+            standardOutput = stdout
+            errorOutput = stderr
+            ignoreExitValue = ignoreFailure
+        }
+        if (result.exitValue != 0 && !ignoreFailure) {
+            throw new GradleException("git ${args.join(' ')} failed:\n${stderr.toString('UTF-8').trim()}")
+        }
+        return stdout.toString('UTF-8').trim()
+    }
+
+    private static List<Integer> parseSemVer(String value) {
+        def clean = value.replaceFirst(/^v/, '').replaceFirst(/-.*$/, '')
+        def matcher = (clean =~ /^(\d+)\.(\d+)\.(\d+)$/)
+        if (!matcher.matches()) {
+            throw new GradleException("Invalid SemVer '${value}'. Expected MAJOR.MINOR.PATCH (e.g. 0.1.0).")
+        }
+        return [matcher[0][1] as int, matcher[0][2] as int, matcher[0][3] as int]
+    }
+
+    private static int compareSemVer(List<Integer> a, List<Integer> b) {
+        for (int i = 0; i < 3; i++) {
+            int cmp = Integer.compare(a[i], b[i])
+            if (cmp != 0) return cmp
+        }
+        return 0
+    }
+
+    @TaskAction
+    void executeRelease() {
+        def branch = targetBranch.get()
+        def currentBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'])
+        if (currentBranch != branch) {
+            throw new GradleException("Releases must run from '${branch}' (current branch: '${currentBranch}').")
+        }
+
+        if (!allowDirty.get()) {
+            def status = runGit(['status', '--porcelain'])
+            if (!status.isEmpty()) {
+                throw new GradleException("Working tree has uncommitted changes. Commit or stash them before running nativeCompileARM64:\n${status}")
+            }
+        }
+
+        if (!dryRun.get()) {
+            runGit(['fetch', 'origin', '--tags'])
+            runGit(['pull', '--rebase', 'origin', branch])
+        } else {
+            runGit(['fetch', 'origin', '--tags'], true)
+        }
+
+        def propsFile = gradlePropertiesFile.get().asFile
+        def propsContent = propsFile.getText('UTF-8')
+        def propMatcher = (propsContent =~ /(?m)^version\s*=\s*(.+)$/)
+        def fileVersion = propMatcher.find() ? propMatcher.group(1).trim() : '0.1.0'
+
+        def latestTag = runGit(['tag', '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname'], true)
+            .split(/\r?\n/)
+            .findAll { it.trim() }
+            .find { true }
+
+        def baseSemVer = parseSemVer(fileVersion)
+        if (latestTag) {
+            def tagSemVer = parseSemVer(latestTag)
+            if (compareSemVer(tagSemVer, baseSemVer) > 0) {
+                baseSemVer = tagSemVer
+            }
+        }
+
+        String nextVersion
+        if (explicitVersion.isPresent() && explicitVersion.get().trim()) {
+            def parsed = parseSemVer(explicitVersion.get().trim())
+            nextVersion = "${parsed[0]}.${parsed[1]}.${parsed[2]}"
+        } else {
+            def bump = bumpType.get().toLowerCase(Locale.ROOT)
+            int major = baseSemVer[0]
+            int minor = baseSemVer[1]
+            int patch = baseSemVer[2]
+            switch (bump) {
+                case 'major':
+                    major += 1
+                    minor = 0
+                    patch = 0
+                    break
+                case 'minor':
+                    minor += 1
+                    patch = 0
+                    break
+                case 'patch':
+                    patch += 1
+                    break
+                default:
+                    throw new GradleException("Unsupported -Pbump='${bump}'. Use 'patch', 'minor', or 'major'.")
+            }
+            nextVersion = "${major}.${minor}.${patch}"
+        }
+
+        def nextTag = "v${nextVersion}"
+        def existingTag = runGit(['tag', '--list', nextTag], true)
+        if (existingTag == nextTag) {
+            throw new GradleException("Git tag '${nextTag}' already exists. Use -PreleaseVersion=... or a different -Pbump.")
+        }
+
+        logger.lifecycle("Preparing ARM64 release ${nextTag} (previous version=${fileVersion}, latestTag=${latestTag ?: 'none'})")
+
+        if (dryRun.get()) {
+            logger.lifecycle("[dryRun] Would update gradle.properties to version=${nextVersion}, commit, tag ${nextTag}, and push to origin/${branch}.")
+            return
+        }
+
+        def updatedProps = propMatcher.reset().find()
+            ? propsContent.replaceFirst(/(?m)^version\s*=\s*.+$/, "version=${nextVersion}")
+            : "version=${nextVersion}\n${propsContent}"
+        propsFile.setText(updatedProps, 'UTF-8')
+
+        runGit(['add', 'gradle.properties'])
+        runGit(['commit', '-m', "chore(release): ${nextTag}"])
+        runGit(['tag', '-a', nextTag, '-m', "Release ${nextTag}"])
+        runGit(['push', 'origin', branch])
+        runGit(['push', 'origin', nextTag])
+
+        logger.lifecycle("Pushed ${nextTag} to origin/${branch}.")
+        logger.lifecycle("GitHub Actions ARM64 build & GHCR release started: https://github.com/martinrevert/Springboot-Aot-GraalVM-multiarch/actions")
+    }
+}
+
+tasks.register('nativeCompileARM64', ReleaseArm64Task) {
+    group = 'distribution'
+    description = 'Runs tests, bumps SemVer, tags vX.Y.Z, and pushes to trigger ARM64 build & GHCR release in GitHub Actions.'
+    dependsOn tasks.named('test')
+    notCompatibleWithConfigurationCache('Release task inspects and pushes git state.')
+
+    gradlePropertiesFile.set(layout.projectDirectory.file('gradle.properties'))
+    bumpType.set(providers.gradleProperty('bump').orElse('patch'))
+    explicitVersion.set(providers.gradleProperty('releaseVersion'))
+    targetBranch.set(providers.gradleProperty('targetBranch').orElse('master'))
+    dryRun.set(providers.gradleProperty('dryRun').map { it.toBoolean() }.orElse(false))
+    allowDirty.set(providers.gradleProperty('allowDirty').map { it.toBoolean() }.orElse(false))
 }
 
 tasks.named('processResources') {

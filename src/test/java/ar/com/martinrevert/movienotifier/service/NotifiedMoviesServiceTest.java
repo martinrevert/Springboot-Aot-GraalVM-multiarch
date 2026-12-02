@@ -28,7 +28,10 @@ class NotifiedMoviesServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new NotifiedMoviesService(notifiedMovieRepository);
+        service = new NotifiedMoviesService(
+            notifiedMovieRepository,
+            NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW
+        );
     }
 
     @Test
@@ -49,7 +52,7 @@ class NotifiedMoviesServiceTest {
         when(notifiedMovieRepository.findByNotifiedAtAfterOrderByNotifiedAtDesc(any(LocalDateTime.class)))
             .thenReturn(List.of());
 
-        LocalDateTime before = LocalDateTime.now().minusDays(NotifiedMoviesService.RECENT_DAYS_WINDOW).minusSeconds(5);
+        LocalDateTime before = LocalDateTime.now().minusDays(NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW).minusSeconds(5);
 
         service.getRecentlyNotifiedMovies();
 
@@ -59,7 +62,7 @@ class NotifiedMoviesServiceTest {
         LocalDateTime cutoff = captor.getValue();
         // The cutoff should be approximately now-15days (within a 10-second tolerance)
         assertTrue(cutoff.isAfter(before), "Cutoff should be after now-15days-5s");
-        assertTrue(cutoff.isBefore(LocalDateTime.now().minusDays(NotifiedMoviesService.RECENT_DAYS_WINDOW).plusSeconds(5)),
+        assertTrue(cutoff.isBefore(LocalDateTime.now().minusDays(NotifiedMoviesService.DEFAULT_RECENT_DAYS_WINDOW).plusSeconds(5)),
             "Cutoff should be before now-15days+5s");
     }
 
