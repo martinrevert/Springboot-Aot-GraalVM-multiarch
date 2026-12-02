@@ -85,6 +85,9 @@ graalvmNative {
             def nativeArmMarch = providers.gradleProperty('nativeArmMarch')
                 .orElse(System.getenv('NATIVE_ARM_MARCH') ?: 'compatibility')
                 .get()
+            def nativeImageThreads = providers.gradleProperty('nativeImageThreads')
+                .orElse(System.getenv('NATIVE_IMAGE_THREADS') ?: Runtime.runtime.availableProcessors().toString())
+                .get()
 
             def detectedGraalVmVendor = providers.gradleProperty('graalvmVendor').orNull
             if (!detectedGraalVmVendor) {
@@ -149,7 +152,7 @@ graalvmNative {
                 '--enable-url-protocols=http,https',
                 '--initialize-at-build-time=org.slf4j,ch.qos.logback,org.hibernate.internal.HEMLogging',
                 '-H:IncludeResources=admin_sdk\\.properties',
-                '-H:NumberOfThreads=6'
+                "-H:NumberOfThreads=${nativeImageThreads}"
             ])
             if (nativeTargetArch.contains('aarch64') || nativeTargetArch.contains('arm64')) {
                 // Build an ARM64 binary that runs on Raspberry Pi 4 (avoid requiring newer extensions like LSE).
