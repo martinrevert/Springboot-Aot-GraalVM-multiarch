@@ -1,6 +1,8 @@
 package ar.com.martinrevert.movienotifier.service;
 
+import ar.com.martinrevert.movienotifier.model.MulticastDelivery;
 import ar.com.martinrevert.movienotifier.model.Subscription;
+import ar.com.martinrevert.movienotifier.repository.MulticastDeliveryRepository;
 import com.google.firebase.messaging.BatchResponse;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.messaging.FirebaseMessagingException;
@@ -15,6 +17,9 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.lang.reflect.Field;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,11 +36,16 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class NotificationServiceTest {
 
+    private static final Clock FIXED_CLOCK = Clock.fixed(Instant.parse("2026-12-02T14:00:00Z"), ZoneOffset.UTC);
+
     @Mock
     private SubscriptionService subscriptionService;
 
     @Mock
     private FirebaseMessaging firebaseMessaging;
+
+    @Mock
+    private MulticastDeliveryRepository multicastDeliveryRepository;
 
     private NotificationService notificationService;
 
@@ -196,6 +206,77 @@ class NotificationServiceTest {
         assertEquals("Movie", extractStringField(notification, "title"));
         assertEquals("Genres: Action, Drama | Country: Argentina | Rating: 8.7", extractStringField(notification, "body"));
         assertEquals("https://img.example/poster.jpg", extractStringField(notification, "image"));
+    }
+
+    @Test
+    void recordsNoSubscribersDeliverySummary() {
+        NotificationService serviceWithRepo = new NotificationService(
+            subscriptionService, firebaseMessaging, multicastDeliveryRepository, FIXED_CLOCK
+        );
+        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of());
+
+        serviceWithRepo.sendMovieNotification("Movie", 42, null, List.of("Drama"), "US", 7.5);
+
+        ArgumentCaptor<MulticastDelivery> captor = ArgumentCaptor.forClass(MulticastDelivery.class);
+        verify(multicastDeliveryRepository).save(captor.capture());
+        MulticastDelivery saved = captor.getValue();
+        assertEquals(MulticastDelivery.STATUS_NO_SUBSCRIBERS, saved.getStatus());
+        assertEquals(0, saved.getTotalTargets());
+        assertEquals(0, saved.getFailureCount());
+    }
+
+    @Test
+    void recordsPartialStatusAndAccurateFailureCountWhenLaterBatchThrowsRuntimeException() throws Exception {
+        NotificationService serviceWithRepo = new NotificationService(
+            subscriptionService, firebaseMessaging, multicastDeliveryRepository, FIXED_CLOCK
+        );
+        List<Subscription> subscriptions = new ArrayList<>(501);
+        for (int i = 0; i < 501; i++) {
+            subscriptions.add(new Subscription("token-" + i));
+        }
+
+        BatchResponse firstBatch = mockSuccessBatchResponse(500);
+        when(subscriptionService.getAllSubscriptions()).thenReturn(subscriptions);
+        when(firebaseMessaging.sendEachForMulticast(any()))
+            .thenReturn(firstBatch)
+            .thenThrow(new RuntimeException("Transport reset"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+            RuntimeException.class,
+            () -> serviceWithRepo.sendMovieNotification("Movie", 10, null, List.of("Action"), "US", 8.0)
+        );
+
+        ArgumentCaptor<MulticastDelivery> captor = ArgumentCaptor.forClass(MulticastDelivery.class);
+        verify(multicastDeliveryRepository).save(captor.capture());
+        MulticastDelivery saved = captor.getValue();
+        assertEquals(MulticastDelivery.STATUS_PARTIAL, saved.getStatus());
+        assertEquals(501, saved.getTotalTargets());
+        assertEquals(500, saved.getSuccessCount());
+        assertEquals(1, saved.getFailureCount());
+        assertEquals("Transport reset", saved.getErrorSummary());
+    }
+
+    @Test
+    void recordsFailedStatusAndFullFailureCountWhenFirstBatchThrowsRuntimeException() throws Exception {
+        NotificationService serviceWithRepo = new NotificationService(
+            subscriptionService, firebaseMessaging, multicastDeliveryRepository, FIXED_CLOCK
+        );
+        when(subscriptionService.getAllSubscriptions()).thenReturn(List.of(new Subscription("tok-1"), new Subscription("tok-2")));
+        when(firebaseMessaging.sendEachForMulticast(any())).thenThrow(new RuntimeException("FCM down"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+            RuntimeException.class,
+            () -> serviceWithRepo.sendMovieNotification("Movie", 11, null, List.of("Sci-Fi"), "US", 8.5)
+        );
+
+        ArgumentCaptor<MulticastDelivery> captor = ArgumentCaptor.forClass(MulticastDelivery.class);
+        verify(multicastDeliveryRepository).save(captor.capture());
+        MulticastDelivery saved = captor.getValue();
+        assertEquals(MulticastDelivery.STATUS_FAILED, saved.getStatus());
+        assertEquals(2, saved.getTotalTargets());
+        assertEquals(0, saved.getSuccessCount());
+        assertEquals(2, saved.getFailureCount());
+        assertEquals("FCM down", saved.getErrorSummary());
     }
 
     private BatchResponse mockSuccessBatchResponse(int count) {

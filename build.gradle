@@ -9,9 +9,18 @@ import java.util.Locale
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 
@@ -163,6 +172,297 @@ graalvmNative {
             }
         }
     }
+}
+
+abstract class FrontendGradleTask extends DefaultTask {
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @Internal
+    abstract DirectoryProperty getFrontendDir()
+
+    @Input
+    abstract ListProperty<String> getGradleArgs()
+
+    @Input
+    @Optional
+    abstract Property<String> getSuccessMessage()
+
+    @Input
+    @Optional
+    abstract Property<Boolean> getIgnoreFailure()
+
+    @Input
+    @Optional
+    abstract ListProperty<String> getCleanupGradleArgs()
+
+    @TaskAction
+    void runFrontendGradle() {
+        File dir = frontendDir.get().asFile
+        boolean isWindows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('win')
+        List<String> wrapperCmd = isWindows
+            ? ['cmd', '/c', new File(dir, 'gradlew.bat').absolutePath]
+            : [new File(dir, 'gradlew').absolutePath]
+        List<String> cmd = new ArrayList<>(wrapperCmd)
+        cmd.addAll(gradleArgs.get())
+
+        boolean ignoreErr = ignoreFailure.getOrElse(false)
+        try {
+            def result = execOperations.exec {
+                workingDir = dir
+                commandLine = cmd
+                ignoreExitValue = ignoreErr
+            }
+
+            if (result.exitValue == 0 && successMessage.isPresent()) {
+                logger.lifecycle(successMessage.get())
+            } else if (result.exitValue != 0) {
+                logger.lifecycle("Frontend task exited with code ${result.exitValue} (server may already be stopped).")
+            }
+        } finally {
+            List<String> cleanup = cleanupGradleArgs.getOrElse([])
+            if (!cleanup.isEmpty()) {
+                execOperations.exec {
+                    workingDir = dir
+                    commandLine = wrapperCmd + cleanup
+                    ignoreExitValue = true
+                }
+            }
+        }
+    }
+}
+
+abstract class StopBackendTask extends DefaultTask {
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @Input
+    abstract Property<Integer> getPort()
+
+    @TaskAction
+    void stopBackend() {
+        int targetPort = port.get()
+        boolean isWindows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('win')
+        List<String> pids = findListeningPids(targetPort, isWindows)
+        if (pids.isEmpty()) {
+            logger.lifecycle("No Spring Boot backend process listening on port ${targetPort}.")
+            return
+        }
+
+        pids.each { pid ->
+            if (!isBackendProcess(pid, isWindows)) {
+                logger.warn("Skipping PID ${pid} on port ${targetPort}: process is not a recognized Java or movie-notifier binary.")
+                return
+            }
+            logger.lifecycle("Stopping Spring Boot backend process PID ${pid} on port ${targetPort}...")
+            def stdout = new ByteArrayOutputStream()
+            def stderr = new ByteArrayOutputStream()
+            def cmd = isWindows
+                ? [
+                    'powershell', '-NoProfile', '-Command',
+                    "taskkill /PID ${pid} /T *> \$null; Start-Sleep -Seconds 2; if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { taskkill /PID ${pid} /T /F }"
+                ]
+                : ['sh', '-c', "kill -TERM ${pid} 2>/dev/null || true; sleep 1; kill -0 ${pid} 2>/dev/null && kill -KILL ${pid} 2>/dev/null || true"]
+            def result = execOperations.exec {
+                commandLine = cmd
+                standardOutput = stdout
+                errorOutput = stderr
+                ignoreExitValue = true
+            }
+            if (result.exitValue == 0) {
+                logger.lifecycle("Stopped backend process PID ${pid}.")
+            } else {
+                def details = stderr.toString('UTF-8').trim() ?: stdout.toString('UTF-8').trim()
+                logger.warn("Could not stop backend PID ${pid} (exit=${result.exitValue}): ${details}")
+            }
+        }
+    }
+
+    private boolean isBackendProcess(String pid, boolean isWindows) {
+        def stdout = new ByteArrayOutputStream()
+        def cmd = isWindows
+            ? ['powershell', '-NoProfile', '-Command', "(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).ProcessName"]
+            : ['sh', '-c', "ps -p ${pid} -o comm= 2>/dev/null || true"]
+        execOperations.exec {
+            commandLine = cmd
+            standardOutput = stdout
+            errorOutput = new ByteArrayOutputStream()
+            ignoreExitValue = true
+        }
+        def procName = stdout.toString('UTF-8').trim().toLowerCase(Locale.ROOT)
+        return procName.contains('java') || procName.contains('movie-notifier')
+    }
+
+    private List<String> findListeningPids(int targetPort, boolean isWindows) {
+        def stdout = new ByteArrayOutputStream()
+        def stderr = new ByteArrayOutputStream()
+        def cmd = isWindows
+            ? [
+                'powershell', '-NoProfile', '-Command',
+                "if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) { " +
+                    "Get-NetTCPConnection -LocalPort ${targetPort} -State Listen -ErrorAction SilentlyContinue " +
+                    "| Select-Object -ExpandProperty OwningProcess " +
+                    "| Where-Object { \$_ -gt 0 } | Sort-Object -Unique " +
+                "} else { " +
+                    "netstat -ano -p tcp | Select-String ':${targetPort}\\s+.*(LISTENING|ESCUCHANDO)\\s+(\\d+)\$' " +
+                    "| ForEach-Object { \$_.Matches[0].Groups[2].Value } " +
+                    "| Where-Object { \$_ -and [int]\$_ -gt 0 } | Sort-Object -Unique " +
+                "}"
+            ]
+            : [
+                'sh', '-c',
+                "(command -v lsof >/dev/null 2>&1 && lsof -ti tcp:${targetPort} -sTCP:LISTEN) || " +
+                "(command -v fuser >/dev/null 2>&1 && fuser ${targetPort}/tcp 2>/dev/null | tr ' ' '\\n') || true"
+            ]
+        execOperations.exec {
+            commandLine = cmd
+            standardOutput = stdout
+            errorOutput = stderr
+            ignoreExitValue = true
+        }
+        return stdout.toString('UTF-8')
+            .split(/\s+/)
+            .collect { it.trim() }
+            .findAll { it ==~ /^\d+$/ && it != '0' }
+            .unique()
+    }
+}
+
+abstract class SyncFrontendWrapperTask extends DefaultTask {
+    @Inject
+    abstract FileSystemOperations getFileSystemOperations()
+
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getSourceGradlew()
+
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getSourceGradlewBat()
+
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getSourceWrapperJar()
+
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getSourceWrapperProps()
+
+    @OutputFile
+    abstract RegularFileProperty getTargetGradlew()
+
+    @OutputFile
+    abstract RegularFileProperty getTargetGradlewBat()
+
+    @OutputFile
+    abstract RegularFileProperty getTargetWrapperJar()
+
+    @OutputFile
+    abstract RegularFileProperty getTargetWrapperProps()
+
+    @TaskAction
+    void syncWrapper() {
+        fileSystemOperations.copy {
+            from(sourceGradlew, sourceGradlewBat)
+            into(targetGradlew.get().asFile.parentFile)
+        }
+        fileSystemOperations.copy {
+            from(sourceWrapperJar, sourceWrapperProps)
+            into(targetWrapperJar.get().asFile.parentFile)
+        }
+    }
+}
+
+tasks.register('syncFrontendWrapper', SyncFrontendWrapperTask) {
+    group = 'frontend'
+    description = 'Copies the root Gradle wrapper into frontend/ so Kobweb tasks work out of the box.'
+    def rootDir = layout.projectDirectory
+    def feDir = rootDir.dir('frontend')
+    sourceGradlew.set(rootDir.file('gradlew'))
+    sourceGradlewBat.set(rootDir.file('gradlew.bat'))
+    sourceWrapperJar.set(rootDir.file('gradle/wrapper/gradle-wrapper.jar'))
+    sourceWrapperProps.set(rootDir.file('gradle/wrapper/gradle-wrapper.properties'))
+    targetGradlew.set(feDir.file('gradlew'))
+    targetGradlewBat.set(feDir.file('gradlew.bat'))
+    targetWrapperJar.set(feDir.file('gradle/wrapper/gradle-wrapper.jar'))
+    targetWrapperProps.set(feDir.file('gradle/wrapper/gradle-wrapper.properties'))
+}
+
+tasks.register('frontendStart', FrontendGradleTask) {
+    group = 'frontend'
+    description = 'Starts the Kobweb frontend dev server on http://localhost:5000 (no Kobweb CLI required).'
+    dependsOn tasks.named('syncFrontendWrapper')
+    notCompatibleWithConfigurationCache('Delegates execution to standalone frontend Gradle build.')
+    frontendDir.set(layout.projectDirectory.dir('frontend'))
+    gradleArgs.set([':site:kobwebStart'])
+    successMessage.set('Kobweb frontend running at http://localhost:5000 (use ./gradlew frontendStop to stop it).')
+}
+
+tasks.register('frontendDev', FrontendGradleTask) {
+    group = 'frontend'
+    description = 'Starts the Kobweb frontend on http://localhost:5000 with continuous live reload (-t).'
+    dependsOn tasks.named('syncFrontendWrapper')
+    notCompatibleWithConfigurationCache('Runs continuous Gradle watch in standalone frontend build.')
+    frontendDir.set(layout.projectDirectory.dir('frontend'))
+    gradleArgs.set([':site:kobwebStart', '-t'])
+}
+
+tasks.register('frontendStop', FrontendGradleTask) {
+    group = 'frontend'
+    description = 'Stops the background Kobweb frontend dev server.'
+    dependsOn tasks.named('syncFrontendWrapper')
+    notCompatibleWithConfigurationCache('Delegates execution to standalone frontend Gradle build.')
+    frontendDir.set(layout.projectDirectory.dir('frontend'))
+    gradleArgs.set([':site:kobwebStop'])
+    ignoreFailure.set(true)
+    successMessage.set('Kobweb frontend stopped.')
+}
+
+tasks.register('backendStop', StopBackendTask) {
+    group = 'frontend'
+    description = 'Stops the local Spring Boot backend listening on port 10000 (override with -PbackendPort=...).'
+    notCompatibleWithConfigurationCache('Inspects and terminates local OS process by listening port.')
+    port.set(
+        providers.gradleProperty('backendPort')
+            .orElse(providers.environmentVariable('SERVER_PORT'))
+            .orElse('10000')
+            .map { Integer.parseInt(it.trim()) }
+    )
+}
+
+tasks.register('frontendExport', FrontendGradleTask) {
+    group = 'frontend'
+    description = 'Exports the static Kobweb production site into frontend/site/.kobweb/site.'
+    dependsOn tasks.named('syncFrontendWrapper')
+    notCompatibleWithConfigurationCache('Delegates execution to standalone frontend Gradle build.')
+    frontendDir.set(layout.projectDirectory.dir('frontend'))
+    gradleArgs.set([
+        ':site:kobwebStart',
+        ':site:kobwebExport',
+        '-PkobwebReuseServer=true',
+        '-PkobwebEnv=PROD',
+        '-PkobwebRunLayout=STATIC',
+        '-PkobwebBuildTarget=RELEASE',
+        '-PkobwebExportLayout=STATIC'
+    ])
+    cleanupGradleArgs.set([':site:kobwebStop'])
+    successMessage.set('Static site exported to frontend/site/.kobweb/site.')
+}
+
+tasks.named('bootRun') {
+    mustRunAfter tasks.named('frontendStart')
+}
+
+tasks.register('devRun') {
+    group = 'frontend'
+    description = 'Starts Kobweb frontend (:5000) and Spring Boot backend (:10000) together in one command.'
+    dependsOn tasks.named('frontendStart'), tasks.named('bootRun')
+}
+
+tasks.register('devStop') {
+    group = 'frontend'
+    description = 'Stops both the Kobweb frontend (:5000) and Spring Boot backend (:10000) together in one command.'
+    dependsOn tasks.named('frontendStop'), tasks.named('backendStop')
 }
 
 abstract class ReleaseArm64Task extends DefaultTask {

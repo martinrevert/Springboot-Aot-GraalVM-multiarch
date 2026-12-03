@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - master
+    paths-ignore:
+      - 'frontend/**'
+      - 'docker-compose.web.yml'
+      - '.github/workflows/release-web-arm64.yml'
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
@@ -132,14 +136,15 @@ jobs:
           mkdir -p dist-docker
           cp build/native/nativeCompile/movie-notifier-native dist-docker/movie-notifier-native
           chmod +x dist-docker/movie-notifier-native
-          cat <<'EOF' > dist-docker/Dockerfile
+          cat <<EOF > dist-docker/Dockerfile
           FROM debian:bookworm-slim
           WORKDIR /opt/movie-notifier
+          ENV APP_VERSION=${{ steps.meta.outputs.version }}
           COPY movie-notifier-native ./movie-notifier-native
           RUN chmod +x /opt/movie-notifier/movie-notifier-native
           EXPOSE 10000
-          HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-            CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${SERVER_PORT:-10000} && printf "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n 1 <&3 | grep -Eq "^HTTP/1\.[01] 200[[:space:]]"'
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \\
+            CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/\${SERVER_PORT:-10000} && printf "GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n" >&3 && head -n 1 <&3 | grep -Eq "^HTTP/1\\.[01] 200[[:space:]]"'
           ENTRYPOINT ["/opt/movie-notifier/movie-notifier-native"]
           EOF
           cp build/native/nativeCompile/movie-notifier-native "movie-notifier-native-linux-arm64"

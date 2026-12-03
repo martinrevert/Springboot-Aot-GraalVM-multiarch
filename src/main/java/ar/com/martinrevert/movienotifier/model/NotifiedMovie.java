@@ -34,6 +34,21 @@ public class NotifiedMovie implements Persistable<Integer> {
     @Column(name = "notified")
     private Boolean notified;
 
+    @Column(name = "rating")
+    private Double rating;
+
+    @Column(name = "language", length = 16)
+    private String language;
+
+    @Column(name = "genres", length = 255)
+    private String genres;
+
+    @Column(name = "movie_year")
+    private Integer movieYear;
+
+    @Column(name = "poster_url", length = 512)
+    private String posterUrl;
+
     @Transient
     private boolean isNew = true;
 
@@ -64,10 +79,32 @@ public class NotifiedMovie implements Persistable<Integer> {
      * @param notified true when a push notification was dispatched, false when skipped by filters
      */
     public NotifiedMovie(Integer movieId, String title, LocalDateTime notifiedAt, boolean notified) {
+        this(movieId, title, notifiedAt, notified, null, null, null, null, null);
+    }
+
+    /**
+     * Creates a notified movie record with full movie metadata for dashboard & table views.
+     */
+    public NotifiedMovie(
+        Integer movieId,
+        String title,
+        LocalDateTime notifiedAt,
+        boolean notified,
+        Double rating,
+        String language,
+        String genres,
+        Integer movieYear,
+        String posterUrl
+    ) {
         this.movieId = movieId;
         this.title = title;
         this.notifiedAt = notifiedAt;
         this.notified = notified;
+        this.rating = rating;
+        this.language = language;
+        this.genres = genres;
+        this.movieYear = movieYear;
+        this.posterUrl = posterUrl;
     }
 
     @Override
@@ -151,11 +188,59 @@ public class NotifiedMovie implements Persistable<Integer> {
     }
 
     /**
+     * Returns the raw nullable {@code notified} column value ({@code null} for legacy rows created
+     * before this column existed).
+     */
+    public Boolean getNotifiedFlag() {
+        return notified;
+    }
+
+    /**
      * Sets whether a push notification was dispatched for this movie.
      *
      * @param notified notification outcome flag
      */
     public void setNotified(Boolean notified) {
         this.notified = notified;
+    }
+
+    public Double getRating() {
+        return rating;
+    }
+
+    public void setRating(Double rating) {
+        this.rating = rating;
+    }
+
+    public String getLanguage() {
+        return language;
+    }
+
+    public void setLanguage(String language) {
+        this.language = language;
+    }
+
+    public String getGenres() {
+        return genres;
+    }
+
+    public void setGenres(String genres) {
+        this.genres = genres;
+    }
+
+    public Integer getMovieYear() {
+        return movieYear;
+    }
+
+    public void setMovieYear(Integer movieYear) {
+        this.movieYear = movieYear;
+    }
+
+    public String getPosterUrl() {
+        return posterUrl;
+    }
+
+    public void setPosterUrl(String posterUrl) {
+        this.posterUrl = posterUrl;
     }
 }

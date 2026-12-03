@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+build/
+site/build/
+site/.kobweb/server/
+site/.kobweb/site/
+kotlin-js-store/
+.idea/
+*.iml

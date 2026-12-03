@@ -7,9 +7,7 @@ import ar.com.martinrevert.movienotifier.repository.NotifiedMovieRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
@@ -25,6 +23,10 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.function.BooleanSupplier;
+import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 @Service
 public class MoviePollingService {
@@ -37,34 +39,59 @@ public class MoviePollingService {
     private final RestClient restClient;
     private final NotificationService notificationService;
     private final NotifiedMovieRepository notifiedMovieRepository;
-    private final double minRating;
-    private final String apiBaseUrl;
+    private final BooleanSupplier pollingEnabledSupplier;
+    private final DoubleSupplier minRatingSupplier;
+    private final Supplier<String> requiredLanguageSupplier;
+    private final Supplier<String> apiBaseUrlSupplier;
+    private final PollingStatusTracker pollingStatusTracker;
     private final Clock clock;
 
     /**
-     * Creates the polling service with a configurable minimum rating threshold, API base URL, and clock.
-     *
-     * @param notificationService service used to send push notifications
-     * @param restClient HTTP client used to call the movies API
-     * @param notifiedMovieRepository repository used for deduplication persistence
-     * @param minRating minimum IMDb rating required to trigger notifications
-     * @param apiBaseUrl base URL of the movies API (e.g. https://movies-api.accel.li/api/v2/)
-     * @param clock clock used for persistence timestamps
+     * Spring-managed constructor using {@link RuntimeConfigService} for live-editable polling settings
+     * and {@link PollingStatusTracker} for dashboard telemetry.
      */
     @Autowired
     public MoviePollingService(
         NotificationService notificationService,
         RestClient restClient,
         NotifiedMovieRepository notifiedMovieRepository,
-        @Value("${movie.polling.min-rating:6.5}") double minRating,
-        @Value("${movie.api.base-url}") String apiBaseUrl,
+        RuntimeConfigService runtimeConfigService,
+        PollingStatusTracker pollingStatusTracker,
         Clock clock
     ) {
+        this(
+            notificationService,
+            restClient,
+            notifiedMovieRepository,
+            runtimeConfigService::isPollingEnabled,
+            runtimeConfigService::getMinRating,
+            runtimeConfigService::getRequiredLanguage,
+            runtimeConfigService::getApiBaseUrl,
+            pollingStatusTracker,
+            clock
+        );
+    }
+
+    /**
+     * Creates the polling service with a fixed minimum rating threshold, API base URL, and clock.
+     */
+    public MoviePollingService(
+        NotificationService notificationService,
+        RestClient restClient,
+        NotifiedMovieRepository notifiedMovieRepository,
+        double minRating,
+        String apiBaseUrl,
+        Clock clock
+    ) {
+        String normalizedBase = normalizeBaseUrl(apiBaseUrl);
         this.restClient = restClient;
         this.notificationService = notificationService;
         this.notifiedMovieRepository = notifiedMovieRepository;
-        this.minRating = minRating;
-        this.apiBaseUrl = apiBaseUrl.endsWith("/") ? apiBaseUrl : apiBaseUrl + "/";
+        this.pollingEnabledSupplier = () -> true;
+        this.minRatingSupplier = () -> minRating;
+        this.requiredLanguageSupplier = () -> REQUIRED_LANGUAGE;
+        this.apiBaseUrlSupplier = () -> normalizedBase;
+        this.pollingStatusTracker = new PollingStatusTracker(clock);
         this.clock = clock;
     }
 
@@ -93,14 +120,41 @@ public class MoviePollingService {
         this(notificationService, restClient, notifiedMovieRepository, DEFAULT_MIN_RATING, apiBaseUrl, Clock.systemUTC());
     }
 
+    private MoviePollingService(
+        NotificationService notificationService,
+        RestClient restClient,
+        NotifiedMovieRepository notifiedMovieRepository,
+        BooleanSupplier pollingEnabledSupplier,
+        DoubleSupplier minRatingSupplier,
+        Supplier<String> requiredLanguageSupplier,
+        Supplier<String> apiBaseUrlSupplier,
+        PollingStatusTracker pollingStatusTracker,
+        Clock clock
+    ) {
+        this.restClient = restClient;
+        this.notificationService = notificationService;
+        this.notifiedMovieRepository = notifiedMovieRepository;
+        this.pollingEnabledSupplier = pollingEnabledSupplier;
+        this.minRatingSupplier = minRatingSupplier;
+        this.requiredLanguageSupplier = requiredLanguageSupplier;
+        this.apiBaseUrlSupplier = apiBaseUrlSupplier;
+        this.pollingStatusTracker = pollingStatusTracker;
+        this.clock = clock;
+    }
+
     /**
      * Polls YTS for movies, filters unseen entries in batches, fetches details in parallel using virtual threads,
      * persists outcomes, and notifies subscribers about eligible new releases.
      */
-    @Scheduled(fixedDelayString = "${movie.polling.fixed-delay-ms:${movie.polling.fixed-rate-ms:60000}}")
     public void pollMovies() {
-        logger.info("Polling for new movies from {}...", apiBaseUrl);
-        String url = apiBaseUrl + "list_movies.json";
+        if (!pollingEnabledSupplier.getAsBoolean()) {
+            logger.debug("Polling is currently paused via runtime configuration.");
+            return;
+        }
+        String currentApiBaseUrl = normalizeBaseUrl(apiBaseUrlSupplier.get());
+        long startNanos = System.nanoTime();
+        logger.info("Polling for new movies from {}...", currentApiBaseUrl);
+        String url = currentApiBaseUrl + "list_movies.json";
         try {
             MovieResponse response = restClient
                 .get()
@@ -110,18 +164,24 @@ public class MoviePollingService {
 
             if (response == null || response.getData() == null || response.getData().getMovies() == null) {
                 logger.warn("Movie API response was null or empty.");
+                pollingStatusTracker.recordFailure(elapsedMs(startNanos), "Movie API response was null or empty");
                 return;
             }
 
             if (response.getStatus() != null && !"ok".equalsIgnoreCase(response.getStatus().trim())) {
                 logger.warn("Movie API returned non-ok status='{}' message='{}'",
                     response.getStatus(), response.getStatusMessage());
+                pollingStatusTracker.recordFailure(
+                    elapsedMs(startNanos),
+                    "Movie API status=" + response.getStatus() + " message=" + response.getStatusMessage()
+                );
                 return;
             }
 
             List<MovieResponse.Movie> rawMovies = response.getData().getMovies();
             if (rawMovies.isEmpty()) {
                 logger.info("Movie API returned 0 movies.");
+                pollingStatusTracker.recordSuccess(0, 0, 0, elapsedMs(startNanos));
                 return;
             }
 
@@ -133,6 +193,7 @@ public class MoviePollingService {
                 }
             }
             if (uniqueCandidates.isEmpty()) {
+                pollingStatusTracker.recordSuccess(0, 0, 0, elapsedMs(startNanos));
                 return;
             }
 
@@ -147,27 +208,41 @@ public class MoviePollingService {
 
             if (unseenMovies.isEmpty()) {
                 logger.info("Poll finished: checked {} movie(s), no new movies found.", uniqueCandidates.size());
+                pollingStatusTracker.recordSuccess(uniqueCandidates.size(), 0, 0, elapsedMs(startNanos));
                 return;
             }
 
             LocalDateTime now = LocalDateTime.now(clock);
+            double currentMinRating = minRatingSupplier.getAsDouble();
+            String requiredLanguage = requiredLanguageSupplier.get();
             List<NotifiedMovie> skippedMovies = new ArrayList<>();
             List<MovieResponse.Movie> moviesNeedingDetails = new ArrayList<>();
 
             for (MovieResponse.Movie movie : unseenMovies) {
-                if (hasPreFilterData(movie) && !isEligibleForNotification(movie.getLanguage(), movie.getRating())) {
+                if (hasPreFilterData(movie, requiredLanguage)
+                    && !isEligibleForNotification(movie.getLanguage(), movie.getRating(), currentMinRating, requiredLanguage)) {
                     String title = resolveMovieTitle(movie);
                     logger.info(
                         "Skipping movie '{}' (ID: {}) via list pre-filter. language='{}' rating={}",
                         title, movie.getId(), movie.getLanguage(), movie.getRating()
                     );
-                    skippedMovies.add(new NotifiedMovie(movie.getId(), title, now, false));
+                    skippedMovies.add(new NotifiedMovie(
+                        movie.getId(),
+                        title,
+                        now,
+                        false,
+                        movie.getRating(),
+                        truncate(movie.getLanguage(), 16),
+                        joinGenres(movie.getGenres()),
+                        movie.getYear(),
+                        truncate(resolvePosterUrl(movie), 512)
+                    ));
                 } else {
                     moviesNeedingDetails.add(movie);
                 }
             }
 
-            Map<Integer, DetailFetchResult> fetchedDetails = fetchDetailsInParallel(moviesNeedingDetails);
+            Map<Integer, DetailFetchResult> fetchedDetails = fetchDetailsInParallel(moviesNeedingDetails, currentApiBaseUrl);
 
             List<EligibleMovieCandidate> eligibleCandidates = new ArrayList<>();
             for (MovieResponse.Movie movie : moviesNeedingDetails) {
@@ -188,21 +263,42 @@ public class MoviePollingService {
                     ? details.getGenres()
                     : movie.getGenres();
                 String countryOrLanguage = firstNonBlank(details.getCountry(), language);
+                String posterUrl = firstNonBlank(resolvePosterUrl(details), resolvePosterUrl(movie));
 
-                if (!isEligibleForNotification(language, rating)) {
+                if (!isEligibleForNotification(language, rating, currentMinRating, requiredLanguage)) {
                     logger.info(
                         "Skipping movie '{}' (ID: {}) because it does not match notification filters. language='{}' rating={}",
                         movieTitle, movie.getId(), language, rating
                     );
-                    skippedMovies.add(new NotifiedMovie(movie.getId(), movieTitle, now, false));
+                    skippedMovies.add(new NotifiedMovie(
+                        movie.getId(),
+                        movieTitle,
+                        now,
+                        false,
+                        rating,
+                        truncate(language, 16),
+                        joinGenres(genres),
+                        movie.getYear(),
+                        truncate(posterUrl, 512)
+                    ));
                     continue;
                 }
 
                 eligibleCandidates.add(new EligibleMovieCandidate(
-                    new NotifiedMovie(movie.getId(), movieTitle, now, true),
+                    new NotifiedMovie(
+                        movie.getId(),
+                        movieTitle,
+                        now,
+                        true,
+                        rating,
+                        truncate(language, 16),
+                        joinGenres(genres),
+                        movie.getYear(),
+                        truncate(posterUrl, 512)
+                    ),
                     movieTitle,
                     movie.getId(),
-                    resolvePosterUrl(movie),
+                    posterUrl,
                     genres,
                     countryOrLanguage,
                     rating
@@ -245,18 +341,25 @@ public class MoviePollingService {
 
             logger.info("Poll finished: checked={} unseen={} notified={}.",
                 uniqueCandidates.size(), unseenMovies.size(), newMoviesCount);
+            pollingStatusTracker.recordSuccess(
+                uniqueCandidates.size(),
+                unseenMovies.size(),
+                newMoviesCount,
+                elapsedMs(startNanos)
+            );
         } catch (Exception e) {
             logger.error("Error while polling for movies", e);
+            pollingStatusTracker.recordFailure(elapsedMs(startNanos), e.getMessage());
         }
     }
 
-    private Map<Integer, DetailFetchResult> fetchDetailsInParallel(List<MovieResponse.Movie> movies) {
+    private Map<Integer, DetailFetchResult> fetchDetailsInParallel(List<MovieResponse.Movie> movies, String baseUrl) {
         if (movies.isEmpty()) {
             return Map.of();
         }
         if (movies.size() == 1) {
-            MovieResponse.Movie single = movies.get(0);
-            return Map.of(single.getId(), fetchMovieDetails(single.getId()));
+            MovieResponse.Movie single = movies.getFirst();
+            return Map.of(single.getId(), fetchMovieDetails(single.getId(), baseUrl));
         }
 
         Semaphore concurrencyLimit = new Semaphore(MAX_CONCURRENT_DETAIL_FETCHES);
@@ -273,7 +376,7 @@ public class MoviePollingService {
                         return DetailFetchResult.failed();
                     }
                     try {
-                        return fetchMovieDetails(movieId);
+                        return fetchMovieDetails(movieId, baseUrl);
                     } finally {
                         concurrencyLimit.release();
                     }
@@ -306,7 +409,12 @@ public class MoviePollingService {
                         entity.getMovieId(),
                         entity.getTitle(),
                         entity.getNotifiedAt(),
-                        entity.isNotified()
+                        entity.isNotified(),
+                        entity.getRating(),
+                        entity.getLanguage(),
+                        entity.getGenres(),
+                        entity.getMovieYear(),
+                        entity.getPosterUrl()
                     );
                     saved.add(notifiedMovieRepository.saveAndFlush(freshEntity));
                 } catch (DataIntegrityViolationException itemEx) {
@@ -317,8 +425,11 @@ public class MoviePollingService {
         }
     }
 
-    private boolean hasPreFilterData(MovieResponse.Movie movie) {
-        return movie.getLanguage() != null && !movie.getLanguage().isBlank() && movie.getRating() != null;
+    private boolean hasPreFilterData(MovieResponse.Movie movie, String requiredLanguage) {
+        boolean anyLang = requiredLanguage == null || requiredLanguage.isBlank()
+            || RuntimeConfigService.ANY_LANGUAGE.equalsIgnoreCase(requiredLanguage.trim());
+        boolean hasLang = anyLang || (movie.getLanguage() != null && !movie.getLanguage().isBlank());
+        return hasLang && movie.getRating() != null;
     }
 
     private String resolveMovieTitle(MovieResponse.Movie movie) {
@@ -341,11 +452,21 @@ public class MoviePollingService {
         return null;
     }
 
-    private DetailFetchResult fetchMovieDetails(Integer movieId) {
+    private String resolvePosterUrl(MovieDetailsResponse.Movie details) {
+        if (details.getLargeCoverImage() != null && !details.getLargeCoverImage().isBlank()) {
+            return details.getLargeCoverImage();
+        }
+        if (details.getMediumCoverImage() != null && !details.getMediumCoverImage().isBlank()) {
+            return details.getMediumCoverImage();
+        }
+        return null;
+    }
+
+    private DetailFetchResult fetchMovieDetails(Integer movieId, String baseUrl) {
         try {
             MovieDetailsResponse detailsResponse = restClient
                 .get()
-                .uri(apiBaseUrl + "movie_details.json?movie_id={movieId}", movieId)
+                .uri(baseUrl + "movie_details.json?movie_id={movieId}", movieId)
                 .retrieve()
                 .body(MovieDetailsResponse.class);
 
@@ -359,11 +480,19 @@ public class MoviePollingService {
         }
     }
 
-    private boolean isEligibleForNotification(String language, Double rating) {
-        if (language == null || rating == null) {
+    private boolean isEligibleForNotification(String language, Double rating, double threshold, String requiredLanguage) {
+        if (rating == null) {
             return false;
         }
-        return REQUIRED_LANGUAGE.equalsIgnoreCase(language.trim()) && rating >= minRating;
+        return RuntimeConfigService.matchesLanguage(language, requiredLanguage) && rating >= threshold;
+    }
+
+    private static String normalizeBaseUrl(String baseUrl) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return "https://movies-api.accel.li/api/v2/";
+        }
+        String trimmed = baseUrl.trim();
+        return trimmed.endsWith("/") ? trimmed : trimmed + "/";
     }
 
     private String firstNonBlank(String primary, String fallback) {
@@ -371,6 +500,27 @@ public class MoviePollingService {
             return primary;
         }
         return fallback;
+    }
+
+    private static String joinGenres(List<String> genres) {
+        if (genres == null || genres.isEmpty()) {
+            return "";
+        }
+        String joined = genres.stream()
+            .filter(value -> value != null && !value.isBlank())
+            .collect(Collectors.joining(", "));
+        return truncate(joined, 255);
+    }
+
+    private static String truncate(String value, int maxLength) {
+        if (value == null || value.length() <= maxLength) {
+            return value;
+        }
+        return value.substring(0, maxLength);
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
     }
 
     private record DetailFetchResult(MovieDetailsResponse.Movie movie, boolean fetchSucceeded) {
