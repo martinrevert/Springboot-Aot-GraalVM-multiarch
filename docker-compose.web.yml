@@ -5,18 +5,17 @@ services:
     container_name: movie-notifier-web
     restart: unless-stopped
     ports:
-      # Default to 8080 to avoid colliding with Kobweb's local dev server port (5000).
-      - "${WEB_PORT:-8080}:80"
+      - "${WEB_PORT:-5000}:80"
     environment:
       # Point to the backend container on a shared Docker network (e.g. http://movie-notifier:10000)
       # or to the host/LAN IP where movie-notifier exposes port 10000 (no trailing slash).
       BACKEND_UPSTREAM: "${BACKEND_UPSTREAM:-http://movie-notifier:10000}"
       ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:-}"
       NGINX_ENVSUBST_FILTER: "^(BACKEND_UPSTREAM|ADMIN_API_TOKEN)$"
-    # If deploying behind Cloudflare Tunnel on a shared Docker network, uncomment and match your network name:
-    # networks:
-    #   - movie_notifier_net
+    networks:
+      - backend_net
 
-# networks:
-#   movie_notifier_net:
-#     external: true
+networks:
+  backend_net:
+    external: true
+    name: ${BACKEND_NETWORK:-movie-notifier-stack_default}
