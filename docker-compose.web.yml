@@ -1,6 +1,6 @@
 services:
   movie-notifier-web:
-    image: ghcr.io/martinrevert/movie-notifier-web:321cfdc
+    image: ghcr.io/martinrevert/movie-notifier-web:latest
     platform: linux/arm64
     container_name: movie-notifier-web
     restart: unless-stopped

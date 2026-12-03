@@ -28,6 +28,9 @@ object ApiClient {
 
     /**
      * Uses same-origin requests in production (behind Nginx reverse proxy + Cloudflare Access,
+     * exposed on port 5000 by default in docker-compose.web.yml), allows an explicit
+     * `<meta name="mn-api-base" content="...">` override (injected by frontend/Dockerfile for
+     * same-origin proxying even on localhost:5000), and falls back to http://localhost:10000
      * during local Kobweb dev on port 5000.
      */
     private fun apiBase(): String {

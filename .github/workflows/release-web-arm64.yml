@@ -98,7 +98,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Movie Notifier Web Dashboard (Kobweb + Nginx)
 
-      - name: Update docker-compose.web.yml on master for Portainer GitOps
+      - name: Publish docker-compose.web.yml to deploy branch for Portainer GitOps
         run: |
           IMAGE_NAME="${{ steps.meta.outputs.image }}"
           TAG="${{ steps.meta.outputs.sha }}"
@@ -106,26 +106,50 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout -- .
-          git fetch origin master
-          git checkout -B master origin/master
+          RENDERED="$(mktemp)"
+          DEPLOY_DIR="$(mktemp -d)"
+          trap 'git worktree remove --force "${DEPLOY_DIR}" 2>/dev/null || rm -rf "${DEPLOY_DIR}"; git worktree prune 2>/dev/null || true; rm -f "${RENDERED}"' EXIT
 
-          sed -i -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${IMAGE_NAME}:${TAG}|" docker-compose.web.yml
+          sed -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${IMAGE_NAME}:${TAG}|" docker-compose.web.yml > "${RENDERED}"
 
-          if ! git diff --quiet docker-compose.web.yml; then
-            git add docker-compose.web.yml
-            git commit -m "chore(deploy-web): ${IMAGE_NAME}:${TAG} [skip ci]"
-            pushed=false
-            for attempt in 1 2 3; do
-              if git pull --rebase origin master && git push origin master; then
-                pushed=true
-                break
+          pushed=false
+          for attempt in 1 2 3 4 5; do
+            git worktree remove --force "${DEPLOY_DIR}" 2>/dev/null || true
+            git worktree prune 2>/dev/null || true
+            rm -rf "${DEPLOY_DIR}"
+
+            if git fetch origin deploy 2>/dev/null; then
+              git worktree add -B deploy "${DEPLOY_DIR}" FETCH_HEAD
+              cp "${RENDERED}" "${DEPLOY_DIR}/docker-compose.web.yml"
+            else
+              git branch -D deploy 2>/dev/null || true
+              git worktree add --detach "${DEPLOY_DIR}"
+              git -C "${DEPLOY_DIR}" checkout --orphan deploy
+              git -C "${DEPLOY_DIR}" rm -rf --quiet .
+              cp "${RENDERED}" "${DEPLOY_DIR}/docker-compose.web.yml"
+              if [ -f docker-compose.yml ]; then
+                cp docker-compose.yml "${DEPLOY_DIR}/docker-compose.yml"
               fi
-              echo "Push conflict on attempt ${attempt}, retrying..."
-              sleep 2
-            done
-            if [ "${pushed}" != "true" ]; then
-              echo "Failed to push docker-compose.web.yml update after 3 attempts."
-              exit 1
             fi
+
+            if ! git -C "${DEPLOY_DIR}" status --porcelain | grep -q .; then
+              echo "No changes to docker-compose.web.yml on deploy branch."
+              pushed=true
+              break
+            fi
+
+            git -C "${DEPLOY_DIR}" add -A
+            git -C "${DEPLOY_DIR}" commit -m "chore(deploy-web): ${IMAGE_NAME}:${TAG}"
+            if git -C "${DEPLOY_DIR}" push origin deploy; then
+              pushed=true
+              break
+            fi
+
+            echo "Push conflict on deploy branch (attempt ${attempt}), retrying..."
+            sleep 2
+          done
+
+          if [ "${pushed}" != "true" ]; then
+            echo "Failed to update deploy branch after 5 attempts."
+            exit 1
           fi

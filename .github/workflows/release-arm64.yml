@@ -172,28 +172,65 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.description=Movie Notifier GraalVM Native ARM64
 
-      - name: Update docker-compose.yml & tag release on master
+      - name: Publish docker-compose.yml to deploy branch & tag release
         run: |
           rm -rf dist-docker
           VERSION="${{ steps.meta.outputs.version }}"
           TAG_NAME="${{ steps.meta.outputs.tag }}"
           IMAGE_NAME="${{ steps.meta.outputs.image }}"
 
-          git fetch origin master --tags
-          git checkout -B master origin/master
-
-          sed -i -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${IMAGE_NAME}:${VERSION}|" docker-compose.yml
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if ! git diff --quiet docker-compose.yml; then
-            git add docker-compose.yml
-            git commit -m "chore(deploy): ${TAG_NAME} (${IMAGE_NAME}:${VERSION}) [skip ci]"
-            git pull --rebase origin master
-            git push origin master
+          RENDERED="$(mktemp)"
+          DEPLOY_DIR="$(mktemp -d)"
+          trap 'git worktree remove --force "${DEPLOY_DIR}" 2>/dev/null || rm -rf "${DEPLOY_DIR}"; git worktree prune 2>/dev/null || true; rm -f "${RENDERED}"' EXIT
+
+          sed -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${IMAGE_NAME}:${VERSION}|" docker-compose.yml > "${RENDERED}"
+
+          pushed=false
+          for attempt in 1 2 3 4 5; do
+            git worktree remove --force "${DEPLOY_DIR}" 2>/dev/null || true
+            git worktree prune 2>/dev/null || true
+            rm -rf "${DEPLOY_DIR}"
+
+            if git fetch origin deploy 2>/dev/null; then
+              git worktree add -B deploy "${DEPLOY_DIR}" FETCH_HEAD
+              cp "${RENDERED}" "${DEPLOY_DIR}/docker-compose.yml"
+            else
+              git branch -D deploy 2>/dev/null || true
+              git worktree add --detach "${DEPLOY_DIR}"
+              git -C "${DEPLOY_DIR}" checkout --orphan deploy
+              git -C "${DEPLOY_DIR}" rm -rf --quiet .
+              cp "${RENDERED}" "${DEPLOY_DIR}/docker-compose.yml"
+              if [ -f docker-compose.web.yml ]; then
+                cp docker-compose.web.yml "${DEPLOY_DIR}/docker-compose.web.yml"
+              fi
+            fi
+
+            if ! git -C "${DEPLOY_DIR}" status --porcelain | grep -q .; then
+              echo "No changes to docker-compose.yml on deploy branch."
+              pushed=true
+              break
+            fi
+
+            git -C "${DEPLOY_DIR}" add -A
+            git -C "${DEPLOY_DIR}" commit -m "chore(deploy): ${TAG_NAME} (${IMAGE_NAME}:${VERSION})"
+            if git -C "${DEPLOY_DIR}" push origin deploy; then
+              pushed=true
+              break
+            fi
+
+            echo "Push conflict on deploy branch (attempt ${attempt}), retrying..."
+            sleep 2
+          done
+
+          if [ "${pushed}" != "true" ]; then
+            echo "Failed to update deploy branch after 5 attempts."
+            exit 1
           fi
 
+          git fetch origin --tags
           if ! git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
             git tag -a "${TAG_NAME}" -m "Release ${TAG_NAME}"
             git push origin "${TAG_NAME}"
