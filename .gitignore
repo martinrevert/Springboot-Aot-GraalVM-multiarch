@@ -238,3 +238,9 @@ build/tmp/jar/MANIFEST.MF
 /build/
 /.idea
 /src/main/resources/application-local.properties
+local.properties
+.kotlin/
+.env
+.env.*
+!.env.example
+*.log

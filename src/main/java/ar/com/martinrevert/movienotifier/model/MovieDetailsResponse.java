@@ -43,6 +43,14 @@ public class MovieDetailsResponse {
         @JsonProperty("rating")
         private Double rating;
 
+        private Integer year;
+
+        @JsonProperty("medium_cover_image")
+        private String mediumCoverImage;
+
+        @JsonProperty("large_cover_image")
+        private String largeCoverImage;
+
         public List<String> getGenres() {
             return genres;
         }
@@ -73,6 +81,30 @@ public class MovieDetailsResponse {
 
         public void setRating(Double rating) {
             this.rating = rating;
+        }
+
+        public Integer getYear() {
+            return year;
+        }
+
+        public void setYear(Integer year) {
+            this.year = year;
+        }
+
+        public String getMediumCoverImage() {
+            return mediumCoverImage;
+        }
+
+        public void setMediumCoverImage(String mediumCoverImage) {
+            this.mediumCoverImage = mediumCoverImage;
+        }
+
+        public String getLargeCoverImage() {
+            return largeCoverImage;
+        }
+
+        public void setLargeCoverImage(String largeCoverImage) {
+            this.largeCoverImage = largeCoverImage;
         }
     }
 }

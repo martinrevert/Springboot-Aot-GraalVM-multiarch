@@ -67,6 +67,7 @@ class MoviePollingServicePersistenceTest {
     void pollMoviesSavesMovieAndSendsNotificationForUnseenMovie() {
         MovieResponse response = createResponseWithMovie(12345, "Test Movie");
         MovieDetailsResponse detailsResponse = createDetailsResponse("en", 7.1);
+        detailsResponse.getData().getMovie().setLargeCoverImage("https://img/details-12345.jpg");
 
         when(restClient.get().uri(anyString()).retrieve().body(eq(MovieResponse.class))).thenReturn(response);
         when(restClient.get().uri(eq("https://movies-api.accel.li/api/v2/movie_details.json?movie_id={movieId}"), eq(12345))
@@ -81,11 +82,14 @@ class MoviePollingServicePersistenceTest {
 
         InOrder inOrder = inOrder(notifiedMovieRepository, notificationService);
         inOrder.verify(notifiedMovieRepository).saveAll(savedCaptor.capture());
-        inOrder.verify(notificationService).sendMovieNotification(eq("Test Movie"), eq(12345), isNull(), isNull(), eq("en"), eq(7.1));
+        inOrder.verify(notificationService).sendMovieNotification(
+            eq("Test Movie"), eq(12345), eq("https://img/details-12345.jpg"), isNull(), eq("en"), eq(7.1)
+        );
 
         List<NotifiedMovie> saved = savedCaptor.getValue();
         assertEquals(1, saved.size());
         assertEquals(12345, saved.get(0).getMovieId());
+        assertEquals("https://img/details-12345.jpg", saved.get(0).getPosterUrl());
         assertTrue(saved.get(0).isNotified());
     }
 

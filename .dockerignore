@@ -8,10 +8,13 @@ build/
 bin/
 .gradle/
 
+# Separate frontend service (built via frontend/Dockerfile)
+frontend/
+docker-compose.web.yml
+
 # Local env files and logs
 *.log
 
 # Avoid baking local Firebase credentials into build context
 serviceAccountKey.json
 src/main/resources/serviceAccountKey.json
-

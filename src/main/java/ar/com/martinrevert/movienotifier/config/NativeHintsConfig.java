@@ -1,9 +1,18 @@
 package ar.com.martinrevert.movienotifier.config;
 
+import ar.com.martinrevert.movienotifier.dto.AppConfigResponse;
+import ar.com.martinrevert.movienotifier.dto.DashboardSummaryResponse;
 import ar.com.martinrevert.movienotifier.dto.ErrorResponse;
 import ar.com.martinrevert.movienotifier.dto.HealthResponse;
+import ar.com.martinrevert.movienotifier.dto.LastMulticastResponse;
+import ar.com.martinrevert.movienotifier.dto.MinRatingConfigResponse;
+import ar.com.martinrevert.movienotifier.dto.MovieTableRowResponse;
 import ar.com.martinrevert.movienotifier.dto.NotifiedMovieResponse;
+import ar.com.martinrevert.movienotifier.dto.PagedMoviesResponse;
 import ar.com.martinrevert.movienotifier.dto.SubscriptionResponse;
+import ar.com.martinrevert.movienotifier.dto.UpdateAppConfigRequest;
+import ar.com.martinrevert.movienotifier.dto.UpdateMinRatingRequest;
+import ar.com.martinrevert.movienotifier.logging.LogEntry;
 import ar.com.martinrevert.movienotifier.model.MovieDetailsResponse;
 import ar.com.martinrevert.movienotifier.model.MovieResponse;
 import com.google.firebase.messaging.AndroidConfig;
@@ -27,10 +36,26 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration(proxyBeanMethods = false)
 @RegisterReflectionForBinding({
+    AppConfigResponse.class,
+    AppConfigResponse.PollingConfig.class,
+    AppConfigResponse.BackfillConfig.class,
+    AppConfigResponse.CleanupConfig.class,
+    AppConfigResponse.LogsConfig.class,
+    AppConfigResponse.BootstrapConfig.class,
+    AppConfigResponse.SettingMeta.class,
+    UpdateAppConfigRequest.class,
     ErrorResponse.class,
     HealthResponse.class,
     NotifiedMovieResponse.class,
     SubscriptionResponse.class,
+    DashboardSummaryResponse.class,
+    DashboardSummaryResponse.PollingStatus.class,
+    LastMulticastResponse.class,
+    MinRatingConfigResponse.class,
+    UpdateMinRatingRequest.class,
+    MovieTableRowResponse.class,
+    PagedMoviesResponse.class,
+    LogEntry.class,
     MovieResponse.class,
     MovieResponse.Data.class,
     MovieResponse.Movie.class,

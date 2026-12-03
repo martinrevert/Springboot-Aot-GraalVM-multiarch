@@ -1,0 +1,12 @@
+site:
+  title: "movie-notifier"
+
+server:
+  files:
+    dev:
+      contentRoot: "build/processedResources/js/main/public"
+      script: "build/kotlin-webpack/js/developmentExecutable/site.js"
+    prod:
+      script: "build/kotlin-webpack/js/productionExecutable/site.js"
+      siteRoot: ".kobweb/site"
+  port: 5000
