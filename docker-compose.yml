@@ -1,6 +1,6 @@
 services:
   movie-notifier:
-    image: ghcr.io/martinrevert/movie-notifier:0.1.0
+    image: ghcr.io/martinrevert/movie-notifier:0.3.0
     platform: linux/arm64
     container_name: movie-notifier
     restart: unless-stopped

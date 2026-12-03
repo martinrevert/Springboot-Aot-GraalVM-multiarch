@@ -8,6 +8,8 @@ ENV NGINX_ENVSUBST_FILTER=^(BACKEND_UPSTREAM|ADMIN_API_TOKEN)$
 
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY ${SITE_DIR} /usr/share/nginx/html
+RUN find /usr/share/nginx/html -type f -name '*.html' -exec \
+  sed -i 's|</head>|<meta name="mn-api-base" content=""></head>|' {} +
 
 EXPOSE 80
 
