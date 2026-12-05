@@ -14,7 +14,7 @@ services:
         done
         exec /opt/movie-notifier/movie-notifier-native
     ports:
-      - "127.0.0.1:10000:10000"
+      - "10000:10000"
     environment:
       SERVER_PORT: "10000"
       SPRING_DATASOURCE_URL: "${SPRING_DATASOURCE_URL}"
